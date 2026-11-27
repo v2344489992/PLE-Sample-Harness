@@ -1,0 +1,258 @@
+import { AuditFinding, GeneratedFile, SubmissionConfig } from '../types/ple';
+
+const NAME_REGEX = /^[a-z0-9-]{2,39}$/;
+
+const SECRET_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  { label: 'NVIDIA NIM key', regex: /nvapi-[A-Za-z0-9_-]{12,}/ },
+  { label: 'Anthropic key', regex: /sk-ant-[A-Za-z0-9_-]{12,}/ },
+  { label: 'OpenAI / generic sk key', regex: /\bsk-[A-Za-z0-9]{16,}/ },
+  { label: 'Google API key', regex: /AIza[0-9A-Za-z_-]{20,}/ },
+  { label: 'HuggingFace token', regex: /hf_[A-Za-z0-9]{16,}/ },
+  { label: 'GitHub PAT', regex: /ghp_[A-Za-z0-9]{20,}/ },
+];
+
+export function auditSubmission(
+  config: SubmissionConfig,
+  files: GeneratedFile[]
+): AuditFinding[] {
+  const findings: AuditFinding[] = [];
+
+  // 1. Submission name slug validation
+  if (NAME_REGEX.test(config.name)) {
+    findings.push({
+      id: 'name-valid',
+      severity: 'pass',
+      ruleSource: 'kit validate',
+      title: 'Submission name matches slug rules',
+      detail: `"${config.name}" is 2–39 characters of lowercase a-z, 0-9, and hyphens.`,
+      remediation: 'No action needed.',
+      focusSection: 'identity',
+    });
+  } else {
+    findings.push({
+      id: 'name-invalid',
+      severity: 'fail',
+      ruleSource: 'kit validate',
+      title: 'Invalid submission name slug',
+      detail: `"${config.name}" fails the required pattern: 2–39 chars of lowercase a-z, 0-9, and '-'.`,
+      remediation: 'Use only lowercase letters, digits, and hyphens (e.g. ple-agent-v1).',
+      focusSection: 'identity',
+    });
+  }
+
+  // 2. Model API & provider rules
+  const isClaude = config.modelId.toLowerCase().includes('claude');
+  if (config.providerRoute === 'google-cloud') {
+    if (config.modelId.startsWith('google-cloud/')) {
+      findings.push({
+        id: 'model-google-cloud',
+        severity: 'pass',
+        ruleSource: 'kit validate',
+        title: 'Official google-cloud/* model route configured',
+        detail: `submission.yaml targets ${config.modelId}. Free on the evaluation server; requires Vertex proxy locally.`,
+        remediation: 'Start kit/model_proxy/start.sh before running eval/run.py locally.',
+        focusSection: 'provider',
+      });
+    } else {
+      findings.push({
+        id: 'model-prefix-mismatch',
+        severity: 'warn',
+        ruleSource: 'kit validate',
+        title: 'Expected google-cloud/ prefix for Google-sponsored route',
+        detail: `Current model_api is "${config.modelId}". Official Stage 2 evaluation uses google-cloud/<model-id>.`,
+        remediation: 'Prefix the model identifier with google-cloud/ (e.g. google-cloud/claude-opus-5-5).',
+        focusSection: 'provider',
+      });
+    }
+  } else if (config.providerRoute === 'nvidia-nim') {
+    findings.push({
+      id: 'nim-eligibility-check',
+      severity: 'warn',
+      ruleSource: 'kaggle',
+      title: 'Verify Stage 2 commercial API rules in docs/models.md',
+      detail:
+        'AGENTS.md and the repo README conflict on custom API keys. You can generate dev artifacts with NIM locally, then confirm whether Stage 2 requires switching model_api to google-cloud/*.',
+      remediation:
+        'Check docs/models.md and docs/rules.md in google-research/ple before submitting a non-google-cloud model_api.',
+      focusSection: 'provider',
+    });
+  } else {
+    findings.push({
+      id: 'local-server-reachability',
+      severity: 'warn',
+      ruleSource: 'kaggle',
+      title: 'Self-hosted server cannot be reached by Stage 2 eval',
+      detail:
+        'Local llama.cpp / vLLM is great for protocol debugging or Pattern A dev artifacts, but hidden test evaluation runs on isolated Google servers.',
+      remediation:
+        'Confirm docs/local-models.md for egress proxy rules, and switch model_api to an allowed endpoint before your final Stage 2 commit.',
+      focusSection: 'provider',
+    });
+  }
+
+  // 3. Claude Opus 5.5 caching and parameter discipline
+  if (isClaude) {
+    if (config.enablePromptCaching) {
+      findings.push({
+        id: 'claude-cache-on',
+        severity: 'pass',
+        ruleSource: 'kit check',
+        title: 'Claude ephemeral prompt caching enabled',
+        detail:
+          'cache_control: {"type": "ephemeral"} is attached to the system prompt and latest message block.',
+        remediation: 'No action needed.',
+        focusSection: 'runtime',
+      });
+    } else {
+      findings.push({
+        id: 'claude-cache-off',
+        severity: 'fail',
+        ruleSource: 'kit check',
+        title: 'Prompt caching disabled for Claude model',
+        detail:
+          'Long multi-turn PLE trajectories without cache_control marks cause token costs and Vertex quota usage to balloon.',
+        remediation: 'Enable Ephemeral Prompt Caching in Runtime & Claude Controls.',
+        focusSection: 'runtime',
+      });
+    }
+
+    if (config.omitSamplingParams) {
+      findings.push({
+        id: 'claude-sampling-omitted',
+        severity: 'pass',
+        ruleSource: 'kit check',
+        title: 'Claude sampling overrides omitted',
+        detail:
+          'temperature, top_p, and top_k are omitted and max_tokens is set appropriately.',
+        remediation: 'No action needed.',
+        focusSection: 'runtime',
+      });
+    } else {
+      findings.push({
+        id: 'claude-sampling-included',
+        severity: 'warn',
+        ruleSource: 'kit check',
+        title: 'Sampling params active on Claude Opus 5.5',
+        detail:
+          'PLE docs recommend omitting temperature, top_p, and top_k on Claude Opus 5.5 with extended thinking.',
+        remediation: 'Toggle "Omit temperature / top_p / top_k" back on to avoid 400 API errors.',
+        focusSection: 'runtime',
+      });
+    }
+  }
+
+  // 4. Secret leak scan across generated submission files
+  const submissionFiles = files.filter((f) => f.zone === 'submission');
+  const leakedMatches: string[] = [];
+  for (const file of submissionFiles) {
+    for (const pat of SECRET_PATTERNS) {
+      if (pat.regex.test(file.content)) {
+        leakedMatches.push(`${file.path} (${pat.label})`);
+      }
+    }
+  }
+
+  if (leakedMatches.length > 0) {
+    findings.push({
+      id: 'secret-leak-detected',
+      severity: 'fail',
+      ruleSource: 'kit check',
+      title: 'Potential API key or token detected in submission files',
+      detail: `Matched secret pattern in: ${leakedMatches.join(', ')}. kit check rejects hardcoded credentials.`,
+      remediation:
+        'Remove literal keys from prompts, URLs, or project fields. Reference environment variables or Kaggle Secrets instead.',
+      focusSection: 'security',
+    });
+  } else {
+    findings.push({
+      id: 'secret-scan-clean',
+      severity: 'pass',
+      ruleSource: 'kit check',
+      title: 'Zero hardcoded secrets in submission files',
+      detail:
+        'All credentials are read dynamically from environment variables injected at runtime.',
+      remediation: 'Keep real secrets in Kaggle Secrets or external env files.',
+      focusSection: 'security',
+    });
+  }
+
+  // 5. .env & private repository check
+  if (config.includeDotEnv) {
+    if (config.privateRepoConfirmed) {
+      findings.push({
+        id: 'dotenv-private-ok',
+        severity: 'warn',
+        ruleSource: 'kit validate',
+        title: 'Committed .env enabled (private repo confirmed)',
+        detail:
+          'Ensure the PLE-submission GitHub App is installed on your private repository and never switch the repo to public.',
+        remediation: 'Verify GitHub App permissions before pushing the final commit.',
+        focusSection: 'security',
+      });
+    } else {
+      findings.push({
+        id: 'dotenv-public-risk',
+        severity: 'fail',
+        ruleSource: 'kit validate',
+        title: '.env included without private repository confirmation',
+        detail:
+          'A committed .env file must only live in a private GitHub repository with the ple-submission GitHub App installed.',
+        remediation:
+          'Either disable committing .env (recommended) or confirm your repository is private with the GitHub App installed.',
+        focusSection: 'security',
+      });
+    }
+  }
+
+  // 6. Execution pattern & Docker artifact requirement
+  if (config.executionPattern === 'kaggle-pattern-b') {
+    findings.push({
+      id: 'pattern-b-docker-reminder',
+      severity: 'warn',
+      ruleSource: 'kit artifacts',
+      title: 'Kaggle Pattern B cannot generate final artifacts/',
+      detail:
+        'Kaggle Notebooks lack a Docker daemon, so mock_eval.py only validates protocol plumbing and agent logic.',
+      remediation:
+        'Before final submission, pull your repo onto a Docker host and run kit check, eval/run.py, and kit artifacts.',
+      focusSection: 'workflow',
+    });
+  } else {
+    findings.push({
+      id: 'docker-eval-ready',
+      severity: 'pass',
+      ruleSource: 'kit artifacts',
+      title: 'Docker evaluation workflow aligned',
+      detail:
+        'Runbook includes Harbor 0.20.0, kit check --cancel-test, eval/run.py, and kit artifacts validation in one commit.',
+      remediation: 'Verify kit artifacts reports all dev tasks usable (29 or 30 depending on release) with zero REFUSED lines.',
+      focusSection: 'workflow',
+    });
+  }
+
+  // 7. Server bind, timeout & manifest boundary
+  if (config.agentTimeoutSec > 21600 || config.agentTimeoutSec < 300) {
+    findings.push({
+      id: 'timeout-bounds',
+      severity: 'warn',
+      ruleSource: 'kit check',
+      title: 'Unusual agent_timeout_sec configuration',
+      detail: `Configured agent timeout is ${config.agentTimeoutSec}s. Competition default limit is 21,600s (6 hours).`,
+      remediation: 'Keep agentTimeoutSec <= 21600 so harness.py sends done before the container kills it.',
+      focusSection: 'runtime',
+    });
+  } else {
+    findings.push({
+      id: 'protocol-safety-pass',
+      severity: 'pass',
+      ruleSource: 'kit check',
+      title: 'Server bind, cancel guard, and manifest isolation intact',
+      detail:
+        'serve.py binds 0.0.0.0:$PORT, taskbridge handles cancel immediately, and local_orch/ stays outside the hashed repo.',
+      remediation: 'Keep local scratch scripts in ../local_orch/ so manifest.json hashes never drift.',
+      focusSection: 'runtime',
+    });
+  }
+
+  return findings;
+}

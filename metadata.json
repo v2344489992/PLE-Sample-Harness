@@ -1,0 +1,6 @@
+{
+  "name": "PLE Submission Workbench",
+  "description": "Interactive submission directory generator, multi-provider switcher, compliance auditor, and protocol simulator for the Physical-Engineering's Last Exam competition.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
