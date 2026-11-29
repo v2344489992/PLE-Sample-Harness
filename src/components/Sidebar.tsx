@@ -180,7 +180,8 @@ export function Sidebar({
               ['configurator', 'Configurator'],
               ['explorer', 'Repo Explorer'],
               ['runbook', 'Runbook'],
-              ['protocol', 'Protocol Lab'],
+              ['dev-lab', 'Dev & Eval Lab'],
+              ['writeup', 'Stage 1 Writeup'],
             ] as Array<[WorkbenchView, string]>
           ).map(([id, label]) => (
             <button

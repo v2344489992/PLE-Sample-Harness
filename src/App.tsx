@@ -1,18 +1,28 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ConfiguratorView } from './components/ConfiguratorView';
-import { ProtocolLabView } from './components/ProtocolLabView';
+import { DevEvalLabView } from './components/DevEvalLabView';
 import { RepoExplorerView } from './components/RepoExplorerView';
 import { RunbookView } from './components/RunbookView';
 import { Sidebar } from './components/Sidebar';
+import { Stage1WriteupView } from './components/Stage1WriteupView';
 import { TopHeader } from './components/TopHeader';
 import { auditSubmission } from './engine/auditor';
 import { exportSubmissionBundleZip } from './engine/exporter';
 import { generateRepositoryFiles } from './engine/generator';
 import { DEFAULT_CONFIG } from './engine/presets';
-import { SubmissionConfig, WorkbenchView } from './types/ple';
+import { DEFAULT_STAGE1_WRITEUP_STATE, OFFLINE_29_DEV_TASKS } from './engine/writeupData';
+import {
+  DevLabSubTab,
+  DevTaskRecord,
+  Stage1WriteupState,
+  SubmissionConfig,
+  WorkbenchView,
+} from './types/ple';
 
 const CONFIG_STORAGE_KEY = 'ple-workbench-config-v1';
 const RUNBOOK_STORAGE_KEY = 'ple-workbench-runbook-v1';
+const TASKS_STORAGE_KEY = 'ple-workbench-tasks-v1';
+const WRITEUP_STORAGE_KEY = 'ple-workbench-writeup-v1';
 
 function loadSavedConfig(): SubmissionConfig {
   try {
@@ -35,10 +45,34 @@ function loadSavedRunbookIds(): string[] {
   }
 }
 
+function loadSavedTasks(): DevTaskRecord[] {
+  try {
+    const raw = localStorage.getItem(TASKS_STORAGE_KEY);
+    if (!raw) return OFFLINE_29_DEV_TASKS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : OFFLINE_29_DEV_TASKS;
+  } catch {
+    return OFFLINE_29_DEV_TASKS;
+  }
+}
+
+function loadSavedWriteup(): Stage1WriteupState {
+  try {
+    const raw = localStorage.getItem(WRITEUP_STORAGE_KEY);
+    if (!raw) return DEFAULT_STAGE1_WRITEUP_STATE;
+    return { ...DEFAULT_STAGE1_WRITEUP_STATE, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_STAGE1_WRITEUP_STATE;
+  }
+}
+
 export default function App() {
   const [config, setConfig] = useState<SubmissionConfig>(loadSavedConfig);
   const [completedStepIds, setCompletedStepIds] = useState<string[]>(loadSavedRunbookIds);
+  const [devTasks, setDevTasks] = useState<DevTaskRecord[]>(loadSavedTasks);
+  const [writeupState, setWriteupState] = useState<Stage1WriteupState>(loadSavedWriteup);
   const [activeView, setActiveView] = useState<WorkbenchView>('configurator');
+  const [devLabSubTab, setDevLabSubTab] = useState<DevLabSubTab>('tasks');
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
@@ -58,6 +92,22 @@ export default function App() {
       // ignore storage quota failures
     }
   }, [completedStepIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(TASKS_STORAGE_KEY, JSON.stringify(devTasks));
+    } catch {
+      // ignore storage quota failures
+    }
+  }, [devTasks]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WRITEUP_STORAGE_KEY, JSON.stringify(writeupState));
+    } catch {
+      // ignore storage quota failures
+    }
+  }, [writeupState]);
 
   const files = useMemo(() => generateRepositoryFiles(config), [config]);
   const findings = useMemo(() => auditSubmission(config, files), [config, files]);
@@ -79,8 +129,8 @@ export default function App() {
   const handleExportBundle = async () => {
     setIsExporting(true);
     try {
-      const filename = await exportSubmissionBundleZip(config, files);
-      setExportNotice(`Exported ${filename} (${config.name}/ + external local_orch/)`);
+      const filename = await exportSubmissionBundleZip(config, files, writeupState.markdownDraft);
+      setExportNotice(`Exported ${filename} (${config.name}/ + local_orch/ + stage1_writeup/)`);
       setTimeout(() => setExportNotice(null), 4500);
     } finally {
       setIsExporting(false);
@@ -160,7 +210,23 @@ export default function App() {
               onClearProgress={() => setCompletedStepIds([])}
             />
           )}
-          {activeView === 'protocol' && <ProtocolLabView config={config} />}
+          {activeView === 'dev-lab' && (
+            <DevEvalLabView
+              config={config}
+              tasks={devTasks}
+              onUpdateTasks={setDevTasks}
+              activeSubTab={devLabSubTab}
+              onSelectSubTab={setDevLabSubTab}
+            />
+          )}
+          {activeView === 'writeup' && (
+            <Stage1WriteupView
+              config={config}
+              tasks={devTasks}
+              state={writeupState}
+              onChangeState={setWriteupState}
+            />
+          )}
         </main>
       </div>
     </div>
