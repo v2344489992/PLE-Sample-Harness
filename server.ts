@@ -11,6 +11,26 @@ import type { Request, Response } from 'express';
 
 const execFileAsync = promisify(execFile);
 
+async function parseUpstreamJson<T = unknown>(resp: globalThis.Response, label: string): Promise<T> {
+  const raw = await resp.text();
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`${label} returned an empty response (HTTP ${resp.status}).`);
+  }
+  if (trimmed.startsWith('<')) {
+    throw new Error(
+      `${label} returned an HTML page (HTTP ${resp.status}) instead of JSON: ${trimmed.slice(0, 140)}`
+    );
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch (err) {
+    throw new Error(
+      `${label} returned invalid JSON (HTTP ${resp.status}): ${err instanceof Error ? err.message : 'parse error'}`
+    );
+  }
+}
+
 const NIM_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const PORT = Number(process.env.PORT || 3000);
 
@@ -280,7 +300,7 @@ async function streamSingleHfTask(
       );
     }
 
-    const pageEntries = (await treeResp.json()) as HfTreeEntry[];
+    const pageEntries = await parseUpstreamJson<HfTreeEntry[]>(treeResp, 'Hugging Face tree API');
     if (Array.isArray(pageEntries)) {
       entries.push(...pageEntries);
     }
@@ -451,36 +471,45 @@ function isNewOrModifiedDeliverable(
   relPath: string,
   size: number,
   currentHash: string,
-  initialSnapshots?: Map<string, string>
+  initialSnapshots?: Map<string, string>,
+  scratchScripts?: Set<string>
 ): boolean {
   if (relPath === '.keep' || relPath.endsWith('/.keep') || size === 0) {
     return false;
   }
+  const inDeliverableDir =
+    relPath.startsWith('deliverables/') || relPath.startsWith('output/') || relPath.includes('/output/');
   if (relPath.endsWith('.py')) {
-    return false;
+    if (scratchScripts?.has(relPath) && !inDeliverableDir) {
+      return false;
+    }
+    if (!inDeliverableDir) {
+      return false;
+    }
   }
   if (initialSnapshots) {
     const prev = initialSnapshots.get(relPath);
     return prev === undefined || prev !== currentHash;
   }
-  return relPath.startsWith('deliverables/') || relPath.startsWith('output/') || relPath.includes('/output/');
+  return inDeliverableDir;
 }
 
 function collectFilesRecursive(
   baseDir: string,
   currentDir: string,
   out: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }>,
-  initialSnapshots?: Map<string, string>
+  initialSnapshots?: Map<string, string>,
+  scratchScripts?: Set<string>
 ) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      collectFilesRecursive(baseDir, full, out, initialSnapshots);
+      collectFilesRecursive(baseDir, full, out, initialSnapshots, scratchScripts);
     } else if (entry.isFile()) {
       const rel = path.relative(baseDir, full).replace(/\\/g, '/');
       const raw = fs.readFileSync(full);
       const hash = crypto.createHash('sha256').update(raw).digest('hex');
-      const isDeliv = isNewOrModifiedDeliverable(rel, raw.byteLength, hash, initialSnapshots);
+      const isDeliv = isNewOrModifiedDeliverable(rel, raw.byteLength, hash, initialSnapshots, scratchScripts);
       out.push({
         path: rel,
         size: raw.byteLength,
@@ -496,18 +525,23 @@ function collectFilesRecursive(
 async function executeSandboxTool(
   workdir: string,
   fnName: string,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  scratchScripts?: Set<string>
 ): Promise<string> {
   try {
+    if (typeof args._parseError === 'string' && args._parseError) {
+      return `Tool error: ${args._parseError}. Keep tool arguments valid JSON; for large files/scripts, write via a concise Python script in run_python.`;
+    }
     if (fnName === 'list_files') {
       const listed: Array<{ path: string; size: number; content: string }> = [];
       collectFilesRecursive(workdir, workdir, listed);
       return JSON.stringify(listed.map((f) => ({ path: f.path, size: f.size })));
     }
     if (fnName === 'read_file') {
-      const rel = String(args.path || '');
+      const rel = String(args.path || '').trim();
+      if (!rel) return 'ERROR: read_file requires a non-empty path.';
       const target = resolveConfinedPath(workdir, rel);
-      if (!fs.existsSync(target)) {
+      if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
         return `ERROR: file not found (${rel})`;
       }
       const raw = fs.readFileSync(target);
@@ -524,24 +558,43 @@ async function executeSandboxTool(
       return slice;
     }
     if (fnName === 'write_file') {
-      const rel = String(args.path || '');
+      const rel = String(args.path || '').trim();
+      if (!rel) return 'ERROR: write_file requires a non-empty path.';
+      if (args.content === undefined || args.content === null) {
+        return 'ERROR: write_file requires a content string.';
+      }
       const target = resolveConfinedPath(workdir, rel);
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      const content = String(args.content || '');
+      const content = String(args.content);
       fs.writeFileSync(target, content, 'utf8');
       return `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${rel}`;
     }
     if (fnName === 'run_python') {
-      const scriptRel = String(args.script_name || 'solve.py').replace(/[^a-zA-Z0-9._/-]/g, '_');
-      const target = resolveConfinedPath(workdir, scriptRel.endsWith('.py') ? scriptRel : `${scriptRel}.py`);
+      const rawScript = String(args.script_name || 'solve.py').trim() || 'solve.py';
+      const scriptRel = rawScript.replace(/[^a-zA-Z0-9._/-]/g, '_');
+      const normalizedRel = scriptRel.endsWith('.py') ? scriptRel : `${scriptRel}.py`;
+      const target = resolveConfinedPath(workdir, normalizedRel);
+      const code = String(args.code || '');
+      if (!code.trim()) {
+        return 'ERROR: run_python requires non-empty Python code.';
+      }
       fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, String(args.code || ''), 'utf8');
-      const { stdout, stderr } = await execFileAsync('python3', [target], {
-        cwd: workdir,
-        timeout: 30000,
-        shell: false,
-      });
-      return `exit_code=0\n${stdout}${stderr}`.slice(0, 24000);
+      fs.writeFileSync(target, code, 'utf8');
+      scratchScripts?.add(path.relative(workdir, target).replace(/\\/g, '/'));
+      try {
+        const { stdout, stderr } = await execFileAsync('python3', [target], {
+          cwd: workdir,
+          timeout: 60000,
+          maxBuffer: 8 * 1024 * 1024,
+          shell: false,
+        });
+        return `exit_code=0\n${stdout}${stderr}`.slice(0, 24000);
+      } catch (pyErr: unknown) {
+        const e = pyErr as { code?: number | string; stdout?: string; stderr?: string; message?: string; killed?: boolean };
+        const exitLabel = e.killed ? 'TIMED_OUT' : String(e.code ?? 1);
+        const combined = `exit_code=${exitLabel}\n${e.stdout || ''}${e.stderr || e.message || ''}`;
+        return combined.slice(0, 24000);
+      }
     }
     return `Unknown tool: ${fnName}`;
   } catch (toolErr) {
@@ -554,6 +607,7 @@ interface SandboxSession {
   taskId: string;
   workdir: string;
   initialSnapshots: Map<string, string>;
+  scratchScripts: Set<string>;
   createdAt: number;
 }
 
@@ -600,7 +654,10 @@ async function runApp() {
         }
       );
       if (treeResp.ok) {
-        const treeData = (await treeResp.json()) as { tree?: Array<{ path?: string }> };
+        const treeData = await parseUpstreamJson<{ tree?: Array<{ path?: string }> }>(
+          treeResp,
+          'GitHub repository tree API'
+        );
         for (const item of treeData.tree || []) {
           const p = item.path || '';
           const match = p.match(/^artifacts\/([^/]+)\//);
@@ -695,48 +752,55 @@ async function runApp() {
     });
   });
 
-  app.post('/api/nim/test-artifact', async (req: Request, res: Response) => {
-    const apiKey = process.env.NVIDIA_API_KEY?.trim();
-    if (!apiKey) {
-      res.status(400).json({
-        error:
-          'NVIDIA_API_KEY is not configured in server environment. Add NVIDIA_API_KEY in AI Studio Settings -> Secrets and retry.',
-      });
-      return;
+  interface NimTraceEntry {
+    step: number;
+    direction: string;
+    type: string;
+    summary: string;
+    payload: unknown;
+  }
+
+  interface NimTestJob {
+    id: string;
+    status: 'running' | 'done' | 'error';
+    httpStatus: number;
+    turnsUsed: number;
+    maxTurns: number;
+    trace: NimTraceEntry[];
+    error?: string;
+    result?: Record<string, unknown>;
+    createdAt: number;
+  }
+
+  const NIM_JOB_TTL_MS = 20 * 60 * 1000;
+  const nimJobs = new Map<string, NimTestJob>();
+
+  const cleanupExpiredNimJobs = () => {
+    const now = Date.now();
+    for (const [id, job] of nimJobs.entries()) {
+      if (now - job.createdAt > NIM_JOB_TTL_MS && job.status !== 'running') {
+        nimJobs.delete(id);
+      }
     }
+  };
 
-    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
-    if (!hfToken) {
-      res.status(400).json({
-        error: 'HF_TOKEN is not configured in server environment. Add HF_TOKEN in Settings -> Secrets to stream dataset tasks.',
-      });
-      return;
+  const executeNimArtifactJob = async (
+    job: NimTestJob,
+    params: {
+      apiKey: string;
+      hfToken: string;
+      modelName: string;
+      taskId: string;
+      starterSpec: string;
+      systemPrompt: string;
+      customInstruction: string;
+      maxTokens: number;
     }
-
-    const body = req.body as Record<string, unknown>;
-    const rawModel = typeof body.modelId === 'string' ? body.modelId.trim() : '';
-    const modelName = rawModel.replace(/^(openai-compatible|google-cloud)\//, '') || 'nvidia/nemotron-3-ultra-550b-a55b';
-    const taskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : '';
-    if (!taskId) {
-      res.status(400).json({ error: 'taskId is required to stream a task from the Hugging Face dataset.' });
-      return;
-    }
-
-    const starterSpec = typeof body.starterSpec === 'string' && body.starterSpec.trim().length > 0 ? body.starterSpec.trim() : '';
-    const systemPrompt =
-      typeof body.systemPrompt === 'string' && body.systemPrompt.trim().length > 0
-        ? body.systemPrompt.trim()
-        : 'You are a physical engineering agent. Inspect workdir, run Python calculations, write exact deliverable files, and summarize deliverables concisely.';
-    const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 4096, 256), 8192);
-
+  ) => {
+    const { apiKey, hfToken, modelName, taskId, starterSpec, systemPrompt, customInstruction, maxTokens } = params;
     const tempWorkdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ple-nim-test-'));
-    const trace: Array<{
-      step: number;
-      direction: string;
-      type: string;
-      summary: string;
-      payload: unknown;
-    }> = [];
+    const scratchScripts = new Set<string>();
+    const trace = job.trace;
 
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
@@ -748,16 +812,15 @@ async function runApp() {
       const streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
         (s) => s.reason !== 'excluded-grader-or-docker' && s.reason !== 'excluded-docker-mcp-runtime'
       );
-      const rawCustom = typeof body.customInstruction === 'string' ? body.customInstruction.trim() : '';
+      const rawCustom = customInstruction.trim();
       const isPlaceholderInstr = !rawCustom || /^Solve dev task\s+/i.test(rawCustom);
       const effectiveInstruction =
         (streamed.instruction && isPlaceholderInstr ? streamed.instruction : rawCustom) ||
         streamed.instruction;
       if (!effectiveInstruction) {
-        res.status(422).json({
-          error: `Dataset task "${taskId}" has no instruction.md in ${HF_DATASET_REPO}.`,
-          trace,
-        });
+        job.status = 'error';
+        job.httpStatus = 422;
+        job.error = `Dataset task "${taskId}" has no instruction.md in ${HF_DATASET_REPO}.`;
         return;
       }
 
@@ -773,6 +836,45 @@ async function runApp() {
       const streamedSummaryNote = ` (streamed ${streamed.workspaceFiles.length} workspace file(s) from ${HF_DATASET_REPO})`;
 
       const initialSnapshots = snapshotDirectory(tempWorkdir);
+      const seededPreviewList = streamed.workspaceFiles
+        .slice(0, 40)
+        .map((f) => `${f.relPath} (${f.size} B)`)
+        .join(', ');
+
+      const hasDeliverableOnDisk = (): boolean => {
+        const current: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
+        collectFilesRecursive(tempWorkdir, tempWorkdir, current, initialSnapshots, scratchScripts);
+        return current.some((f) => Boolean(f.isDeliverable));
+      };
+
+      const callNimWithRetry = async (payload: Record<string, unknown>) => {
+        let lastResp: globalThis.Response | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const resp = await fetch(NIM_CHAT_URL, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${apiKey}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(90000),
+            });
+            lastResp = resp;
+            if (resp.ok || (resp.status >= 400 && resp.status < 500 && resp.status !== 429)) {
+              return resp;
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+          }
+        }
+        if (lastResp) return lastResp;
+        throw lastErr instanceof Error ? lastErr : new Error('NIM request failed after retries');
+      };
 
       trace.push({
         step: 1,
@@ -792,53 +894,98 @@ async function runApp() {
         { role: 'system', content: systemPrompt },
         {
           role: 'user',
-          content: `Current working directory: . (Important: if task instructions reference absolute paths like '/filesystem/...' or '/app/...', strip the leading '/' in Python scripts and use relative paths such as 'filesystem/...' from CWD '.'; create parent directories with os.makedirs(..., exist_ok=True)).\nSandbox Environment: Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools to inspect files (start with list_files), verify calculations in Python, write every requested deliverable file to the exact relative path, and finish with a concise summary naming each deliverable path.`,
+          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files (${streamed.workspaceFiles.length}): ${seededPreviewList || 'none'}\nSandbox Environment: Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools to verify calculations in Python, write EVERY requested deliverable file to disk (write_file for text/JSON/CSV/Markdown or run_python for binary .xlsx/.pdf/.zip), and finish with a concise summary naming each deliverable path.`,
         },
       ];
 
-      const maxTurns = 20;
+      const maxTurns = job.maxTurns;
       let turnsUsed = 0;
+      let emptyNudges = 0;
+      let noDeliverableNudgeUsed = false;
+
+      const runToolCalls = async (
+        turnIdx: number,
+        toolCalls: Array<{ id?: string; type?: string; function?: { name?: string; arguments?: string } }>,
+        remainingAfterTurn: number
+      ) => {
+        for (let i = 0; i < toolCalls.length; i++) {
+          const call = toolCalls[i];
+          const fnName = call.function?.name || '';
+          const callId = call.id || `call_${turnIdx}_${i}`;
+          let args: Record<string, unknown> = {};
+          const rawArgs = call.function?.arguments;
+          if (typeof rawArgs === 'object' && rawArgs !== null) {
+            args = rawArgs as Record<string, unknown>;
+          } else {
+            try {
+              const parsed = JSON.parse(String(rawArgs || '{}'));
+              args =
+                typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+                  ? (parsed as Record<string, unknown>)
+                  : { _parseError: 'Tool arguments must be a JSON object' };
+            } catch (parseErr) {
+              args = {
+                _parseError: `Malformed or truncated JSON arguments (${parseErr instanceof Error ? parseErr.message : 'parse error'})`,
+              };
+            }
+          }
+
+          let toolOutput = await executeSandboxTool(tempWorkdir, fnName, args, scratchScripts);
+          if (i === toolCalls.length - 1 && remainingAfterTurn <= 3 && remainingAfterTurn > 0) {
+            toolOutput += `\n\n[Turn budget notice: ${remainingAfterTurn} turn(s) remaining. Ensure all required deliverables are written to disk immediately.]`;
+          }
+
+          trace.push({
+            step: trace.length + 1,
+            direction: 'harness->orchestrator',
+            type: fnName === 'run_python' ? 'exec' : fnName,
+            summary: `${fnName}(${JSON.stringify(args).slice(0, 90)})`,
+            payload: { tool: fnName, arguments: args, output: toolOutput.slice(0, 1200) },
+          });
+
+          messages.push({
+            role: 'tool',
+            tool_call_id: callId,
+            content: toolOutput,
+          });
+        }
+      };
+
       for (let turn = 0; turn < maxTurns; turn++) {
         turnsUsed = turn + 1;
-        const nimResp = await fetch(NIM_CHAT_URL, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: modelName,
-            messages,
-            tools: TOOL_DEFINITIONS,
-            max_tokens: maxTokens,
-            temperature: 0.2,
-          }),
-          signal: AbortSignal.timeout(90000),
+        job.turnsUsed = turnsUsed;
+        const nimResp = await callNimWithRetry({
+          model: modelName,
+          messages,
+          tools: TOOL_DEFINITIONS,
+          max_tokens: maxTokens,
+          temperature: 0.2,
         });
 
         if (!nimResp.ok) {
           const errText = await nimResp.text();
-          res.status(502).json({
-            error: `NVIDIA NIM returned HTTP ${nimResp.status}: ${errText.slice(0, 500)}`,
-            trace,
-          });
+          job.status = 'error';
+          job.httpStatus = 502;
+          job.error = `NVIDIA NIM returned HTTP ${nimResp.status}: ${errText.slice(0, 500)}`;
           return;
         }
 
-        const data = (await nimResp.json()) as {
+        const data = await parseUpstreamJson<{
           choices?: Array<{
+            finish_reason?: string | null;
             message?: {
               role?: string;
               content?: string | null;
+              reasoning_content?: string | null;
               tool_calls?: Array<{
-                id: string;
-                type: string;
-                function: { name: string; arguments: string };
-              }>;
+                id?: string;
+                type?: string;
+                function?: { name?: string; arguments?: string };
+              }> | null;
             };
           }>;
           usage?: { prompt_tokens?: number; completion_tokens?: number };
-        };
+        }>(nimResp, 'NVIDIA NIM');
 
         const usage = data.usage || {};
         const inTok = Number(usage.prompt_tokens || 0);
@@ -862,43 +1009,129 @@ async function runApp() {
         const msg = data.choices?.[0]?.message;
         if (!msg) break;
 
-        messages.push(msg as Record<string, unknown>);
-        const toolCalls = msg.tool_calls || [];
+        const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+        const sanitizedMsg: Record<string, unknown> = {
+          role: 'assistant',
+          content: msg.content ?? '',
+        };
+        if (toolCalls.length > 0) {
+          sanitizedMsg.tool_calls = toolCalls.map((tc, i) => ({
+            id: tc.id || `call_${turn}_${i}`,
+            type: 'function',
+            function: {
+              name: tc.function?.name || '',
+              arguments: typeof tc.function?.arguments === 'string'
+                ? tc.function.arguments
+                : JSON.stringify(tc.function?.arguments || {}),
+            },
+          }));
+        }
+        messages.push(sanitizedMsg);
 
         if (toolCalls.length === 0) {
-          finalMessage = (msg.content || '').trim();
+          const candidateText = (msg.content || '').trim();
+          if (!candidateText && emptyNudges < 1 && turn < maxTurns - 1) {
+            emptyNudges++;
+            messages.push({
+              role: 'user',
+              content:
+                'Your previous response was empty (likely truncated during reasoning). Issue a concrete tool call (write_file or run_python) to write the required deliverable(s), or return your concise final summary.',
+            });
+            continue;
+          }
+          if (!hasDeliverableOnDisk() && !noDeliverableNudgeUsed && turn < maxTurns - 1) {
+            noDeliverableNudgeUsed = true;
+            messages.push({
+              role: 'user',
+              content:
+                'WARNING: 0 new/modified deliverable files exist in the workspace yet. Do NOT stop with text only — use write_file or run_python right now to write every required deliverable file to disk.',
+            });
+            continue;
+          }
+          finalMessage = candidateText;
           break;
         }
 
-        for (const call of toolCalls) {
-          let args: Record<string, unknown> = {};
-          try {
-            args = JSON.parse(call.function.arguments || '{}');
-          } catch {
-            args = {};
-          }
+        await runToolCalls(turn, toolCalls, maxTurns - (turn + 1));
+      }
 
-          const fnName = call.function.name;
-          const toolOutput = await executeSandboxTool(tempWorkdir, fnName, args);
-
-          trace.push({
-            step: trace.length + 1,
-            direction: 'harness->orchestrator',
-            type: fnName === 'run_python' ? 'exec' : fnName,
-            summary: `${fnName}(${JSON.stringify(args).slice(0, 90)})`,
-            payload: { tool: fnName, arguments: args, output: toolOutput.slice(0, 1200) },
-          });
-
+      // Final tool-enabled flush turn if the loop exited without writing any deliverable
+      if (!hasDeliverableOnDisk()) {
+        try {
           messages.push({
-            role: 'tool',
-            tool_call_id: call.id,
-            content: toolOutput,
+            role: 'user',
+            content:
+              'FINAL DELIVERABLE FLUSH: No deliverable file has been written to disk yet. Immediately call write_file or run_python right now to write the required deliverable file(s) using your computed results.',
           });
+          const flushResp = await callNimWithRetry({
+            model: modelName,
+            messages,
+            tools: TOOL_DEFINITIONS,
+            max_tokens: maxTokens,
+            temperature: 0.2,
+          });
+          if (flushResp.ok) {
+            const flushData = await parseUpstreamJson<{
+              choices?: Array<{
+                message?: {
+                  content?: string | null;
+                  tool_calls?: Array<{
+                    id?: string;
+                    type?: string;
+                    function?: { name?: string; arguments?: string };
+                  }> | null;
+                };
+              }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            }>(flushResp, 'NVIDIA NIM flush turn');
+            const fIn = Number(flushData.usage?.prompt_tokens || 0);
+            const fOut = Number(flushData.usage?.completion_tokens || 0);
+            totalInputTokens += fIn;
+            totalOutputTokens += fOut;
+            if (fIn || fOut) {
+              trace.push({
+                step: trace.length + 1,
+                direction: 'harness->orchestrator',
+                type: 'usage',
+                summary: `Deliverable flush usage (${fIn} in / ${fOut} out)`,
+                payload: { type: 'usage', model: modelName, input_tokens: fIn, output_tokens: fOut },
+              });
+            }
+            const flushMsg = flushData.choices?.[0]?.message;
+            const flushCalls = Array.isArray(flushMsg?.tool_calls) ? flushMsg.tool_calls : [];
+            if (flushMsg) {
+              messages.push({
+                role: 'assistant',
+                content: flushMsg.content ?? '',
+                ...(flushCalls.length > 0
+                  ? {
+                      tool_calls: flushCalls.map((tc, i) => ({
+                        id: tc.id || `call_flush_${i}`,
+                        type: 'function',
+                        function: {
+                          name: tc.function?.name || '',
+                          arguments: typeof tc.function?.arguments === 'string'
+                            ? tc.function.arguments
+                            : JSON.stringify(tc.function?.arguments || {}),
+                        },
+                      })),
+                    }
+                  : {}),
+              });
+              if (flushCalls.length > 0) {
+                await runToolCalls(maxTurns, flushCalls, 0);
+              } else if (!finalMessage && flushMsg.content) {
+                finalMessage = flushMsg.content.trim();
+              }
+            }
+          }
+        } catch {
+          // proceed to final collection & wrap-up
         }
       }
 
       const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
-      collectFilesRecursive(tempWorkdir, tempWorkdir, producedFiles, initialSnapshots);
+      collectFilesRecursive(tempWorkdir, tempWorkdir, producedFiles, initialSnapshots, scratchScripts);
       producedFiles.sort((a, b) => Number(Boolean(b.isDeliverable)) - Number(Boolean(a.isDeliverable)));
 
       const deliverablePaths = producedFiles.filter((f) => Boolean(f.isDeliverable)).map((f) => f.path);
@@ -945,10 +1178,10 @@ async function runApp() {
             signal: AbortSignal.timeout(45000),
           });
           if (wrapResp.ok) {
-            const wrapData = (await wrapResp.json()) as {
+            const wrapData = await parseUpstreamJson<{
               choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
               usage?: { prompt_tokens?: number; completion_tokens?: number };
-            };
+            }>(wrapResp, 'NVIDIA NIM wrap-up turn');
             const wIn = Number(wrapData.usage?.prompt_tokens || 0);
             const wOut = Number(wrapData.usage?.completion_tokens || 0);
             totalInputTokens += wIn;
@@ -1023,7 +1256,9 @@ async function runApp() {
         .digest('hex')
         .slice(0, 16);
 
-      res.json({
+      job.status = 'done';
+      job.httpStatus = 200;
+      job.result = {
         ok: true,
         taskId,
         model: modelName,
@@ -1049,15 +1284,122 @@ async function runApp() {
         },
         files: producedFiles,
         trace,
-      });
+      };
     } catch (err) {
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'Unexpected server error running NIM artifact test',
-        trace,
-      });
+      job.status = 'error';
+      job.httpStatus = 500;
+      job.error = err instanceof Error ? err.message : 'Unexpected server error running NIM artifact test';
     } finally {
       fs.rmSync(tempWorkdir, { recursive: true, force: true });
     }
+  };
+
+  const validateNimRequest = (req: Request, res: Response) => {
+    const apiKey = process.env.NVIDIA_API_KEY?.trim();
+    if (!apiKey) {
+      res.status(400).json({
+        error:
+          'NVIDIA_API_KEY is not configured in server environment. Add NVIDIA_API_KEY in AI Studio Settings -> Secrets and retry.',
+      });
+      return null;
+    }
+
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    if (!hfToken) {
+      res.status(400).json({
+        error: 'HF_TOKEN is not configured in server environment. Add HF_TOKEN in Settings -> Secrets to stream dataset tasks.',
+      });
+      return null;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawModel = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+    const modelName = rawModel.replace(/^(openai-compatible|google-cloud)\//, '') || 'nvidia/nemotron-3-ultra-550b-a55b';
+    const taskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : '';
+    if (!taskId) {
+      res.status(400).json({ error: 'taskId is required to stream a task from the Hugging Face dataset.' });
+      return null;
+    }
+
+    const starterSpec = typeof body.starterSpec === 'string' && body.starterSpec.trim().length > 0 ? body.starterSpec.trim() : '';
+    const systemPrompt =
+      typeof body.systemPrompt === 'string' && body.systemPrompt.trim().length > 0
+        ? body.systemPrompt.trim()
+        : 'You are a physical engineering agent. Inspect workdir, run Python calculations, write exact deliverable files, and summarize deliverables concisely.';
+    const customInstruction = typeof body.customInstruction === 'string' ? body.customInstruction : '';
+    const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 8192, 512), 16384);
+
+    return { apiKey, hfToken, modelName, taskId, starterSpec, systemPrompt, customInstruction, maxTokens };
+  };
+
+  // Async background NIM job start (<20ms response; avoids gateway/proxy idle timeouts)
+  app.post('/api/nim/test-artifact/start', (req: Request, res: Response) => {
+    cleanupExpiredNimJobs();
+    const params = validateNimRequest(req, res);
+    if (!params) return;
+
+    const job: NimTestJob = {
+      id: crypto.randomUUID(),
+      status: 'running',
+      httpStatus: 202,
+      turnsUsed: 0,
+      maxTurns: 24,
+      trace: [],
+      createdAt: Date.now(),
+    };
+    nimJobs.set(job.id, job);
+
+    void executeNimArtifactJob(job, params);
+
+    res.status(202).json({
+      ok: true,
+      jobId: job.id,
+      status: job.status,
+      maxTurns: job.maxTurns,
+    });
+  });
+
+  app.get('/api/nim/test-artifact/status/:jobId', (req: Request, res: Response) => {
+    cleanupExpiredNimJobs();
+    const jobId = String(req.params.jobId || '').trim();
+    const job = nimJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: 'NIM test job not found or expired.' });
+      return;
+    }
+
+    res.json({
+      ok: job.status !== 'error',
+      jobId: job.id,
+      status: job.status,
+      turnsUsed: job.turnsUsed,
+      maxTurns: job.maxTurns,
+      traceCount: job.trace.length,
+      error: job.error,
+      result: job.status === 'done' ? job.result : undefined,
+    });
+  });
+
+  app.post('/api/nim/test-artifact', async (req: Request, res: Response) => {
+    cleanupExpiredNimJobs();
+    const params = validateNimRequest(req, res);
+    if (!params) return;
+
+    const job: NimTestJob = {
+      id: crypto.randomUUID(),
+      status: 'running',
+      httpStatus: 200,
+      turnsUsed: 0,
+      maxTurns: 24,
+      trace: [],
+      createdAt: Date.now(),
+    };
+    await executeNimArtifactJob(job, params);
+    if (job.status === 'error') {
+      res.status(job.httpStatus || 500).json({ error: job.error || 'NIM test failed', trace: job.trace });
+      return;
+    }
+    res.json(job.result);
   });
 
   // Confined Python/file sandbox endpoints for browser-direct llama.cpp 1-task testing
@@ -1120,6 +1462,7 @@ async function runApp() {
         taskId: rawTaskId,
         workdir,
         initialSnapshots: snapshotDirectory(workdir),
+        scratchScripts: new Set<string>(),
         createdAt: Date.now(),
       });
 
@@ -1156,8 +1499,11 @@ async function runApp() {
         ? (body.arguments as Record<string, unknown>)
         : {};
 
-    const output = await executeSandboxTool(session.workdir, fnName, args);
-    res.json({ ok: true, output });
+    const output = await executeSandboxTool(session.workdir, fnName, args, session.scratchScripts);
+    const currentFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
+    collectFilesRecursive(session.workdir, session.workdir, currentFiles, session.initialSnapshots, session.scratchScripts);
+    const hasDeliverable = currentFiles.some((f) => Boolean(f.isDeliverable));
+    res.json({ ok: true, output, hasDeliverable });
   });
 
   app.post('/api/sandbox/finish', (req: Request, res: Response) => {
@@ -1174,7 +1520,7 @@ async function runApp() {
 
     try {
       const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
-      collectFilesRecursive(session.workdir, session.workdir, producedFiles, session.initialSnapshots);
+      collectFilesRecursive(session.workdir, session.workdir, producedFiles, session.initialSnapshots, session.scratchScripts);
 
       const harnessHash = crypto
         .createHash('sha256')
@@ -1198,6 +1544,25 @@ async function runApp() {
       fs.rmSync(session.workdir, { recursive: true, force: true });
       sandboxSessions.delete(sessionId);
     }
+  });
+
+  // Ensure unknown /api/* paths and Express errors return JSON instead of Vite's <!doctype html>
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  app.use((err: unknown, req: Request, res: Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const status =
+        typeof (err as { status?: number })?.status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      res.status(status).json({
+        error: err instanceof Error ? err.message : 'Internal API server error.',
+      });
+      return;
+    }
+    next(err);
   });
 
   if (process.env.NODE_ENV !== 'production') {

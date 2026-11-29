@@ -41,23 +41,47 @@ export function auditSubmission(
     });
   }
 
+const OFFICIAL_GOOGLE_CLOUD_MODELS = new Set([
+  'google-cloud/gemini-4-argon',
+  'google-cloud/gemini-4-carbon',
+  'google-cloud/gemini-4-neon',
+  'google-cloud/gemini-4-hydrogen',
+  'google-cloud/gemini-3.8-flash',
+  'google-cloud/gemini-3.1-pro-preview',
+  'google-cloud/claude-opus-5-5',
+  'google-cloud/gpt-oss-120b',
+  'google-cloud/glm-5.2',
+  'google-cloud/gemma-4-26b',
+  'google-cloud/llama-4-maverick',
+]);
+
   // 2. Model API & provider rules
   const isClaude = config.modelId.toLowerCase().includes('claude');
   if (config.providerRoute === 'google-cloud') {
-    if (config.modelId.startsWith('google-cloud/')) {
+    if (OFFICIAL_GOOGLE_CLOUD_MODELS.has(config.modelId)) {
       findings.push({
         id: 'model-google-cloud',
         severity: 'pass',
         ruleSource: 'kit validate',
         title: 'Official google-cloud/* model route configured',
-        detail: `submission.yaml targets ${config.modelId}. Free on the evaluation server; requires Vertex proxy locally.`,
+        detail: `submission.yaml targets ${config.modelId} (in kit/models.py GOOGLE_CLOUD allowlist). Free on the evaluation server; requires Vertex proxy locally.`,
         remediation: 'Start kit/model_proxy/start.sh before running eval/run.py locally.',
+        focusSection: 'provider',
+      });
+    } else if (config.modelId.startsWith('google-cloud/')) {
+      findings.push({
+        id: 'model-google-cloud-unknown',
+        severity: 'fail',
+        ruleSource: 'kit validate',
+        title: 'Unknown google-cloud/* model identifier',
+        detail: `"${config.modelId}" is not in kit/models.py GOOGLE_CLOUD (allowed: gemini-4-*, gemini-3.8-flash, gemini-3.1-pro-preview, claude-opus-5-5, gpt-oss-120b, glm-5.2, gemma-4-26b, llama-4-maverick).`,
+        remediation: 'Select one of the official google-cloud/* models supported by kit/models.py.',
         focusSection: 'provider',
       });
     } else {
       findings.push({
         id: 'model-prefix-mismatch',
-        severity: 'warn',
+        severity: 'fail',
         ruleSource: 'kit validate',
         title: 'Expected google-cloud/ prefix for Google-sponsored route',
         detail: `Current model_api is "${config.modelId}". Official Stage 2 evaluation uses google-cloud/<model-id>.`,
@@ -69,28 +93,28 @@ export function auditSubmission(
     findings.push({
       id: 'nim-eligibility-check',
       severity: 'warn',
-      ruleSource: 'kaggle',
-      title: 'Verify Stage 2 commercial API rules in docs/models.md',
+      ruleSource: 'kit validate',
+      title: 'openai-compatible/* is local_only for competition scoring',
       detail:
-        'AGENTS.md and the repo README conflict on custom API keys. You can generate dev artifacts with NIM locally, then confirm whether Stage 2 requires switching model_api to google-cloud/*.',
+        'Per kit/spec.py and docs/models.md, openai-compatible/* + model_base_url runs locally (via --env-file local.env), while official Stage 2 competition submissions require model_api: google-cloud/<id>.',
       remediation:
-        'Check docs/models.md and docs/rules.md in google-research/ple before submitting a non-google-cloud model_api.',
+        'Use nvidia-nim locally for dev experiments, then switch submission.yaml to google-cloud/<id> (and remove model_base_url) before your final commit.',
       focusSection: 'provider',
     });
   } else {
     const dockerEndpoint =
       config.llamaTopology === 'kaggle-tunnel' || config.executionPattern === 'kaggle-pattern-a'
         ? config.localTunnelUrl
-        : 'http://host.docker.internal:8080/v1';
+        : 'http://localhost:8090/v1 (via Caddy auth gate)';
 
     findings.push({
       id: 'local-server-reachability',
       severity: 'warn',
-      ruleSource: 'kaggle',
-      title: 'Local llama.cpp target must switch to google-cloud/* for Stage 2',
-      detail: `Configured for ${config.llamaTopology === 'kaggle-tunnel' ? 'Kaggle GPU + cloudflared tunnel' : 'Local Docker host (host.docker.internal:8080/v1)'} at ${dockerEndpoint}. Great for dev artifacts and Stage 1 comparison, but Stage 2 hidden eval runs on isolated Google servers.`,
+      ruleSource: 'kit validate',
+      title: 'Local server uses placeholder model_base_url + --model-base-url override',
+      detail: `kit/models.py requires a public https:// model_base_url in submission.yaml (https://llm.example.org/v1) and rejects http:// or localhost there. At runtime, pass --env-file local.env --model-base-url ${dockerEndpoint}; Stage 2 final submissions must switch to google-cloud/*.`,
       remediation:
-        'Verify docs/local-models.md egress proxy rules for Docker eval, and switch model_api to google-cloud/<id> before your Stage 2 commit.',
+        'Run local_orch/Caddyfile in front of llama-server (--alias, -np 1 --kv-unified, --jinja), pass --model-base-url at CLI time, and switch to google-cloud/* for Stage 2.',
       focusSection: 'provider',
     });
 
@@ -230,17 +254,17 @@ export function auditSubmission(
     });
   }
 
-  // 5. .env & private repository check
+  // 5. .env & private repository check (kit/spec.py reads no API keys from repo)
   if (config.includeDotEnv) {
     if (config.privateRepoConfirmed) {
       findings.push({
         id: 'dotenv-private-ok',
         severity: 'warn',
         ruleSource: 'kit validate',
-        title: 'Committed .env enabled (private repo confirmed)',
+        title: 'Committed .env is ignored by google-research/ple evaluator',
         detail:
-          'Ensure the PLE-submission GitHub App is installed on your private repository and never switch the repo to public.',
-        remediation: 'Verify GitHub App permissions before pushing the final commit.',
+          'Per kit/spec.py and docs/models.md, the competition evaluator reads no API keys from the submission repo. Keep keys outside git in ../local_orch/local.env and pass --env-file ../local_orch/local.env locally.',
+        remediation: 'Disable committed .env and use external --env-file local.env instead.',
         focusSection: 'security',
       });
     } else {
@@ -248,11 +272,11 @@ export function auditSubmission(
         id: 'dotenv-public-risk',
         severity: 'fail',
         ruleSource: 'kit validate',
-        title: '.env included without private repository confirmation',
+        title: '.env included in repository without private repo confirmation',
         detail:
-          'A committed .env file must only live in a private GitHub repository with the ple-submission GitHub App installed.',
+          'Never commit .env or API keys to a submission repo; kit/spec.py injects keys externally via --env-file local.env locally and reads none on the competition server.',
         remediation:
-          'Either disable committing .env (recommended) or confirm your repository is private with the GitHub App installed.',
+          'Disable committing .env and pass credentials via --env-file ../local_orch/local.env.',
         focusSection: 'security',
       });
     }
@@ -305,6 +329,20 @@ export function auditSubmission(
         'serve.py binds 0.0.0.0:$PORT, taskbridge handles cancel immediately, and local_orch/ stays outside the hashed repo.',
       remediation: 'Keep local scratch scripts in ../local_orch/ so manifest.json hashes never drift.',
       focusSection: 'runtime',
+    });
+  }
+
+  if (config.architecture === 'pi-template') {
+    findings.push({
+      id: 'pi-template-stub-warn',
+      severity: 'warn',
+      ruleSource: 'kit check',
+      title: 'Pi Template task-tools.ts is a stub in this generator',
+      detail:
+        'Modular Python ships the full WebSocket TaskBridge + MCP + chunked file loop. Pi Template generates a placeholder task-tools.ts unless replaced with the official submission-template Pi adapter.',
+      remediation:
+        'Use Modular Python for turnkey evaluation, or replace task-tools.ts with the official submission-template implementation before running kit check.',
+      focusSection: 'identity',
     });
   }
 

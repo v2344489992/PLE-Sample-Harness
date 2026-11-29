@@ -131,6 +131,7 @@ export function ArtifactTestView({
   const [streamError, setStreamError] = useState<string | null>(null);
 
   const [running, setRunning] = useState<boolean>(false);
+  const [nimProgress, setNimProgress] = useState<string | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [result, setResult] = useState<NimTestResult | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
@@ -140,13 +141,37 @@ export function ArtifactTestView({
 
   const previewSeqRef = useRef<number>(0);
 
+  const safeReadJson = async <T = Record<string, unknown>>(resp: globalThis.Response, label: string): Promise<T> => {
+    const raw = await resp.text();
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error(`${label} returned an empty response (HTTP ${resp.status}).`);
+    }
+    if (trimmed.startsWith('<')) {
+      throw new Error(
+        `${label} returned an HTML page instead of JSON (HTTP ${resp.status}). Check that the backend server or model endpoint URL is running and returns JSON.`
+      );
+    }
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch (err) {
+      throw new Error(
+        `${label} returned invalid JSON (HTTP ${resp.status}): ${err instanceof Error ? err.message : 'parse error'}`
+      );
+    }
+  };
+
   const fetchHfTaskPreview = useCallback(async (id: string) => {
     const seq = ++previewSeqRef.current;
     setStreamingPreview(true);
     setStreamError(null);
     try {
       const resp = await fetch(`/api/hf/task/${encodeURIComponent(id)}`);
-      const data = await resp.json();
+      const data = await safeReadJson<{
+        error?: string;
+        instruction?: string;
+        files?: Array<{ path: string; size: number }>;
+      }>(resp, 'HF task stream');
       if (seq !== previewSeqRef.current) return;
       if (!resp.ok) {
         setStreamError(data.error || `Failed streaming ${id} from Hugging Face.`);
@@ -186,10 +211,10 @@ export function ArtifactTestView({
       if (!nimResp.ok) {
         throw new Error(`Status check failed (${nimResp.status})`);
       }
-      const data = (await nimResp.json()) as NimStatusResponse;
+      const data = await safeReadJson<NimStatusResponse>(nimResp, 'NIM status');
       setStatus(data);
       if (hfResp.ok) {
-        const hfData = (await hfResp.json()) as { configured?: boolean };
+        const hfData = await safeReadJson<{ configured?: boolean }>(hfResp, 'HF status');
         setHfConfigured(Boolean(hfData.configured));
       }
     } catch (err) {
@@ -215,11 +240,12 @@ export function ArtifactTestView({
 
   const handleRunNimTest = async () => {
     setRunning(true);
+    setNimProgress('Starting background NIM job...');
     setRunError(null);
     setResult(null);
     setSavedToTracker(false);
     try {
-      const resp = await fetch('/api/nim/test-artifact', {
+      const startResp = await fetch('/api/nim/test-artifact/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -229,15 +255,68 @@ export function ArtifactTestView({
           starterSpec,
           systemPrompt: config.systemPrompt,
           harnessNote: config.harnessNote,
-          maxTokens: Math.min(config.maxTokens, 8192),
+          maxTokens: Math.min(Math.max(config.maxTokens, 8192), 16384),
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setRunError(data.error || `Test failed with status ${resp.status}`);
+      const startData = await safeReadJson<{ ok?: boolean; jobId?: string; maxTurns?: number; error?: string }>(
+        startResp,
+        'NIM test start'
+      );
+      if (!startResp.ok || !startData.jobId) {
+        setRunError(startData.error || `Failed starting NIM test (HTTP ${startResp.status})`);
         return;
       }
-      const typed = data as NimTestResult;
+
+      const jobId = startData.jobId;
+      let typed: NimTestResult | null = null;
+      let consecutivePollErrors = 0;
+
+      for (let poll = 0; poll < 300; poll++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        let statusData: {
+          status?: 'running' | 'done' | 'error';
+          turnsUsed?: number;
+          maxTurns?: number;
+          traceCount?: number;
+          error?: string;
+          result?: NimTestResult;
+        };
+        try {
+          const statusResp = await fetch(`/api/nim/test-artifact/status/${encodeURIComponent(jobId)}`);
+          statusData = await safeReadJson(statusResp, 'NIM test status');
+          if (!statusResp.ok && statusResp.status === 404) {
+            throw new Error(statusData.error || 'NIM job expired on server.');
+          }
+          consecutivePollErrors = 0;
+        } catch (pollErr) {
+          consecutivePollErrors++;
+          if (consecutivePollErrors >= 5) {
+            throw pollErr;
+          }
+          continue;
+        }
+
+        if (statusData.status === 'running') {
+          setNimProgress(
+            `Running Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 24} · ${statusData.traceCount || 0} trace events`
+          );
+          continue;
+        }
+        if (statusData.status === 'error') {
+          setRunError(statusData.error || 'NIM artifact test failed.');
+          return;
+        }
+        if (statusData.status === 'done' && statusData.result) {
+          typed = statusData.result;
+          break;
+        }
+      }
+
+      if (!typed) {
+        setRunError('Timed out waiting for background NIM test job to finish.');
+        return;
+      }
+
       const modelTag: FailureCategory =
         typed.suggestedFailureCategory && FAILURE_CATEGORIES.includes(typed.suggestedFailureCategory)
           ? typed.suggestedFailureCategory
@@ -266,6 +345,7 @@ export function ArtifactTestView({
       setRunError(err instanceof Error ? err.message : 'Network error executing artifact test.');
     } finally {
       setRunning(false);
+      setNimProgress(null);
     }
   };
 
@@ -298,7 +378,14 @@ export function ArtifactTestView({
           starterSpec,
         }),
       });
-      const sessionData = await sessionResp.json();
+      const sessionData = await safeReadJson<{
+        error?: string;
+        sessionId?: string;
+        instruction?: string;
+        seedFiles?: string[];
+        skippedFiles?: Array<{ path: string; reason: string }>;
+        toolDefinitions?: unknown;
+      }>(sessionResp, 'Sandbox session');
       if (!sessionResp.ok || !sessionData.sessionId) {
         throw new Error(sessionData.error || 'Failed to initialize isolated sandbox session.');
       }
@@ -330,16 +417,91 @@ export function ArtifactTestView({
         config.systemPrompt.trim() ||
         'You are a physical engineering agent. Inspect workdir, run Python calculations, write exact deliverable files, and summarize deliverables concisely.';
 
+      const seededList = Array.isArray(sessionData.seedFiles)
+        ? (sessionData.seedFiles as string[]).slice(0, 40).join(', ')
+        : '';
+
       const messages: Array<Record<string, unknown>> = [
         { role: 'system', content: sysPrompt },
         {
           role: 'user',
-          content: `Current working directory: . (Important: if task instructions reference absolute paths like '/filesystem/...' or '/app/...', strip the leading '/' in Python scripts and use relative paths such as 'filesystem/...' from CWD '.'; create parent directories with os.makedirs(..., exist_ok=True)).\nSandbox Environment: Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools to inspect files (start with list_files), verify calculations in Python, write every requested deliverable file, and finish with a concise summary naming each deliverable path.`,
+          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files: ${seededList || 'none'}\nSandbox Environment: Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools to verify calculations in Python, write EVERY requested deliverable file to disk (write_file for text/JSON/CSV/Markdown or run_python for binary .xlsx/.pdf/.zip), and finish with a concise summary naming each deliverable path.`,
         },
       ];
 
-      const maxTurns = 20;
+      const maxTurns = 24;
+      const llamaMaxTokens = Math.min(Math.max(config.maxTokens, 8192), 16384);
       let turnsUsed = 0;
+      let hasDeliverable = false;
+      let emptyNudges = 0;
+      let noDeliverableNudgeUsed = false;
+
+      const executeLlamaToolCalls = async (
+        turnIdx: number,
+        toolCalls: Array<{ id?: string; type?: string; function?: { name?: string; arguments?: string } }>,
+        remainingAfterTurn: number
+      ) => {
+        for (let i = 0; i < toolCalls.length; i++) {
+          const call = toolCalls[i];
+          const fnName = call.function?.name || '';
+          const callId = call.id || `call_${turnIdx}_${i}`;
+          let parsedArgs: Record<string, unknown> = {};
+          const rawArgs = call.function?.arguments;
+          if (typeof rawArgs === 'object' && rawArgs !== null) {
+            parsedArgs = rawArgs as Record<string, unknown>;
+          } else {
+            try {
+              const parsed = JSON.parse(String(rawArgs || '{}'));
+              parsedArgs =
+                typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+                  ? (parsed as Record<string, unknown>)
+                  : { _parseError: 'Tool arguments must be a JSON object' };
+            } catch (parseErr) {
+              parsedArgs = {
+                _parseError: `Malformed or truncated JSON arguments (${parseErr instanceof Error ? parseErr.message : 'parse error'})`,
+              };
+            }
+          }
+
+          const toolResp = await fetch('/api/sandbox/exec-tool', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sessionId,
+              name: fnName,
+              arguments: parsedArgs,
+            }),
+          });
+          const toolJson = await safeReadJson<{ output?: string; error?: string; hasDeliverable?: boolean }>(
+            toolResp,
+            'Sandbox tool execution'
+          );
+          if (toolResp.ok && typeof toolJson.hasDeliverable === 'boolean') {
+            hasDeliverable = toolJson.hasDeliverable;
+          }
+          let toolOutput = toolResp.ok
+            ? String(toolJson.output || '')
+            : `Tool error: ${toolJson.error || toolResp.status}`;
+          if (i === toolCalls.length - 1 && remainingAfterTurn <= 3 && remainingAfterTurn > 0) {
+            toolOutput += `\n\n[Turn budget notice: ${remainingAfterTurn} turn(s) remaining. Ensure all required deliverables are written to disk immediately.]`;
+          }
+
+          trace.push({
+            step: trace.length + 1,
+            direction: 'harness->orchestrator',
+            type: fnName === 'run_python' ? 'exec' : fnName,
+            summary: `${fnName}(${JSON.stringify(parsedArgs).slice(0, 90)})`,
+            payload: { tool: fnName, arguments: parsedArgs, output: toolOutput.slice(0, 1200) },
+          });
+
+          messages.push({
+            role: 'tool',
+            tool_call_id: callId,
+            content: toolOutput,
+          });
+        }
+      };
+
       for (let turn = 0; turn < maxTurns; turn++) {
         turnsUsed = turn + 1;
         const llmResp = await fetch(`${cleanEndpoint}/chat/completions`, {
@@ -352,7 +514,7 @@ export function ArtifactTestView({
             model: llamaModel,
             messages,
             tools: sessionData.toolDefinitions,
-            max_tokens: Math.min(config.maxTokens, 8192),
+            max_tokens: llamaMaxTokens,
             temperature: 0.2,
           }),
         });
@@ -362,20 +524,20 @@ export function ArtifactTestView({
           throw new Error(`llama-server returned HTTP ${llmResp.status}: ${errText.slice(0, 400)}`);
         }
 
-        const data = (await llmResp.json()) as {
+        const data = await safeReadJson<{
           choices?: Array<{
             message?: {
               role?: string;
               content?: string | null;
               tool_calls?: Array<{
-                id: string;
+                id?: string;
                 type?: string;
-                function: { name: string; arguments: string };
-              }>;
+                function?: { name?: string; arguments?: string };
+              }> | null;
             };
           }>;
           usage?: { prompt_tokens?: number; completion_tokens?: number };
-        };
+        }>(llmResp, `Local model (${cleanEndpoint}/chat/completions)`);
 
         const inTok = Number(data.usage?.prompt_tokens || 0);
         const outTok = Number(data.usage?.completion_tokens || 0);
@@ -392,49 +554,120 @@ export function ArtifactTestView({
 
         const msg = data.choices?.[0]?.message;
         if (!msg) break;
-        messages.push(msg as Record<string, unknown>);
 
-        const toolCalls = msg.tool_calls || [];
+        const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+        const sanitizedMsg: Record<string, unknown> = {
+          role: 'assistant',
+          content: msg.content ?? '',
+        };
+        if (toolCalls.length > 0) {
+          sanitizedMsg.tool_calls = toolCalls.map((tc, i) => ({
+            id: tc.id || `call_${turn}_${i}`,
+            type: 'function',
+            function: {
+              name: tc.function?.name || '',
+              arguments: typeof tc.function?.arguments === 'string'
+                ? tc.function.arguments
+                : JSON.stringify(tc.function?.arguments || {}),
+            },
+          }));
+        }
+        messages.push(sanitizedMsg);
+
         if (toolCalls.length === 0) {
-          finalMessage = (msg.content || '').trim();
+          const candidateText = (msg.content || '').trim();
+          if (!candidateText && emptyNudges < 1 && turn < maxTurns - 1) {
+            emptyNudges++;
+            messages.push({
+              role: 'user',
+              content:
+                'Your previous response was empty (likely truncated). Issue a concrete tool call (write_file or run_python) to write the required deliverable(s), or return your concise final summary.',
+            });
+            continue;
+          }
+          if (!hasDeliverable && !noDeliverableNudgeUsed && turn < maxTurns - 1) {
+            noDeliverableNudgeUsed = true;
+            messages.push({
+              role: 'user',
+              content:
+                'WARNING: 0 new/modified deliverable files exist in the workspace yet. Do NOT stop with text only — use write_file or run_python right now to write every required deliverable file to disk.',
+            });
+            continue;
+          }
+          finalMessage = candidateText;
           break;
         }
 
-        for (const call of toolCalls) {
-          let parsedArgs: Record<string, unknown> = {};
-          try {
-            parsedArgs = JSON.parse(call.function.arguments || '{}');
-          } catch {
-            parsedArgs = {};
-          }
+        await executeLlamaToolCalls(turn, toolCalls, maxTurns - (turn + 1));
+      }
 
-          const toolResp = await fetch('/api/sandbox/exec-tool', {
+      if (!hasDeliverable) {
+        try {
+          messages.push({
+            role: 'user',
+            content:
+              'FINAL DELIVERABLE FLUSH: No deliverable file has been written to disk yet. Immediately call write_file or run_python right now to write the required deliverable file(s) using your computed results.',
+          });
+          const flushResp = await fetch(`${cleanEndpoint}/chat/completions`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer dummy-local-key',
+            },
             body: JSON.stringify({
-              sessionId,
-              name: call.function.name,
-              arguments: parsedArgs,
+              model: llamaModel,
+              messages,
+              tools: sessionData.toolDefinitions,
+              max_tokens: llamaMaxTokens,
+              temperature: 0.2,
             }),
           });
-          const toolJson = await toolResp.json();
-          const toolOutput = toolResp.ok
-            ? String(toolJson.output || '')
-            : `Tool error: ${toolJson.error || toolResp.status}`;
-
-          trace.push({
-            step: trace.length + 1,
-            direction: 'harness->orchestrator',
-            type: call.function.name === 'run_python' ? 'exec' : call.function.name,
-            summary: `${call.function.name}(${JSON.stringify(parsedArgs).slice(0, 90)})`,
-            payload: { tool: call.function.name, arguments: parsedArgs, output: toolOutput.slice(0, 1200) },
-          });
-
-          messages.push({
-            role: 'tool',
-            tool_call_id: call.id,
-            content: toolOutput,
-          });
+          if (flushResp.ok) {
+            const flushData = await safeReadJson<{
+              choices?: Array<{
+                message?: {
+                  content?: string | null;
+                  tool_calls?: Array<{
+                    id?: string;
+                    type?: string;
+                    function?: { name?: string; arguments?: string };
+                  }> | null;
+                };
+              }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            }>(flushResp, 'Local model flush turn');
+            totalIn += Number(flushData.usage?.prompt_tokens || 0);
+            totalOut += Number(flushData.usage?.completion_tokens || 0);
+            const flushMsg = flushData.choices?.[0]?.message;
+            const flushCalls = Array.isArray(flushMsg?.tool_calls) ? flushMsg.tool_calls : [];
+            if (flushMsg) {
+              messages.push({
+                role: 'assistant',
+                content: flushMsg.content ?? '',
+                ...(flushCalls.length > 0
+                  ? {
+                      tool_calls: flushCalls.map((tc, i) => ({
+                        id: tc.id || `call_flush_${i}`,
+                        type: 'function',
+                        function: {
+                          name: tc.function?.name || '',
+                          arguments: typeof tc.function?.arguments === 'string'
+                            ? tc.function.arguments
+                            : JSON.stringify(tc.function?.arguments || {}),
+                        },
+                      })),
+                    }
+                  : {}),
+              });
+              if (flushCalls.length > 0) {
+                await executeLlamaToolCalls(maxTurns, flushCalls, 0);
+              } else if (!finalMessage && flushMsg.content) {
+                finalMessage = flushMsg.content.trim();
+              }
+            }
+          }
+        } catch {
+          // proceed to final wrap-up
         }
       }
 
@@ -454,15 +687,15 @@ export function ArtifactTestView({
             body: JSON.stringify({
               model: llamaModel,
               messages,
-              max_tokens: Math.min(config.maxTokens, 8192),
+              max_tokens: llamaMaxTokens,
               temperature: 0.2,
             }),
           });
           if (wrapResp.ok) {
-            const wrapData = (await wrapResp.json()) as {
+            const wrapData = await safeReadJson<{
               choices?: Array<{ message?: { content?: string | null } }>;
               usage?: { prompt_tokens?: number; completion_tokens?: number };
-            };
+            }>(wrapResp, 'Local model wrap-up turn');
             const wIn = Number(wrapData.usage?.prompt_tokens || 0);
             const wOut = Number(wrapData.usage?.completion_tokens || 0);
             totalIn += wIn;
@@ -496,7 +729,12 @@ export function ArtifactTestView({
         }),
       });
       sessionId = null;
-      const finishData = await finishResp.json();
+      const finishData = await safeReadJson<{
+        error?: string;
+        taskId: string;
+        manifestPreview: NimTestResult['manifestPreview'];
+        files: NimTestResult['files'];
+      }>(finishResp, 'Sandbox finish');
       if (!finishResp.ok) {
         throw new Error(finishData.error || 'Failed to finalize sandbox session.');
       }
@@ -516,7 +754,10 @@ export function ArtifactTestView({
       try {
         const refResp = await fetch(`/api/ple/template-reference/${encodeURIComponent(finishData.taskId)}`);
         if (refResp.ok) {
-          const refJson = (await refResp.json()) as { available?: boolean; finalMessage?: string };
+          const refJson = await safeReadJson<{ available?: boolean; finalMessage?: string }>(
+            refResp,
+            'Template reference'
+          );
           templateRef = {
             available: Boolean(refJson.available),
             finalMessage: String(refJson.finalMessage || ''),
@@ -564,9 +805,9 @@ export function ArtifactTestView({
           }),
         });
         if (clsResp.ok) {
-          const clsData = (await clsResp.json()) as {
+          const clsData = await safeReadJson<{
             choices?: Array<{ message?: { content?: string | null } }>;
-          };
+          }>(clsResp, 'Failure classifier');
           const rawCls = (clsData.choices?.[0]?.message?.content || '').trim();
           const m = rawCls.match(/\{[\s\S]*\}/);
           if (m) {
@@ -961,7 +1202,7 @@ export function ArtifactTestView({
             <Play className="w-3.5 h-3.5" />
             <span>
               {running
-                ? 'Running 1-Task Agent Loop...'
+                ? nimProgress || 'Running 1-Task Agent Loop...'
                 : testBackend === 'nim'
                 ? 'Run 1-Artifact Test (NIM)'
                 : 'Run 1-Artifact Test (llama.cpp)'}

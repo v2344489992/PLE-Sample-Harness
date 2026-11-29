@@ -76,8 +76,10 @@ export const PROVIDER_PRESETS: Record<
     defaultModelId: 'google-cloud/claude-opus-5-5',
     suggestedModels: [
       'google-cloud/claude-opus-5-5',
-      'google-cloud/claude-sonnet-5-0',
-      'google-cloud/gemini-3-pro',
+      'google-cloud/gemini-3.8-flash',
+      'google-cloud/gemini-4-argon',
+      'google-cloud/gpt-oss-120b',
+      'google-cloud/gemma-4-26b',
     ],
     defaultBaseUrl: 'http://127.0.0.1:4000',
     defaultApiKeyEnvVar: 'ANTHROPIC_API_KEY',

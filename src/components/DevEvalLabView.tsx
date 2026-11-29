@@ -72,7 +72,11 @@ export function DevEvalLabView({
     setSyncNotice(null);
     try {
       const resp = await fetch('/api/ple/dev-tasks');
-      const data = (await resp.json()) as {
+      const raw = await resp.text();
+      if (raw.trim().startsWith('<')) {
+        throw new Error(`Unexpected HTML response (HTTP ${resp.status})`);
+      }
+      const data = JSON.parse(raw) as {
         syncedFromGitHub: boolean;
         count: number;
         tasks: Array<{ id: string }>;

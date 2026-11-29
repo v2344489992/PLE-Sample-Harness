@@ -97,27 +97,37 @@ export function buildRunbookSteps(config: SubmissionConfig): RunbookStep[] {
       const effectiveUrl =
         config.llamaTopology === 'kaggle-tunnel'
           ? config.localTunnelUrl
-          : 'http://host.docker.internal:8080/v1';
+          : 'http://localhost:8090/v1';
       steps.push({
         id: 'll-3',
-        phase: '03. Local llama-server + Docker Bridge',
-        title: 'Start llama-server outside repo and point Docker containers to host',
+        phase: '03. Local llama-server + Caddy Auth Gate',
+        title: 'Start llama-server + local_orch/Caddyfile (:8090) outside repo',
         summary:
-          'Runs Q4 GGUF weights with quantized KV cache on 0.0.0.0:8080 so Harbor Docker containers reach the model via host.docker.internal.',
-        command: `${buildLlamaServerCommand(config)}\n\n# In a second terminal on the Docker host:\nexport MODEL_BASE_URL="${effectiveUrl}"\nexport MODEL_API_KEY="dummy-local-key"\nexport MODEL_NAME="${config.modelId.replace(/^openai-compatible\//, '')}"`,
-        notes:
-          'On Linux Docker Engine, ensure container->host traffic resolves via --add-host=host.docker.internal:host-gateway.',
+          'Matches docs/local-models.md: Caddy verifies Bearer $MODEL_API_KEY on :8090 and proxies /v1/* to llama-server (--alias, -np 1 --kv-unified, --jinja) without putting keys in submission.yaml.',
+        command: `${buildLlamaServerCommand(config)}\n\n# In a second terminal outside ${repoDir}:\ncp ../local_orch/local.env.example ../local_orch/local.env\nset -a && source ../local_orch/local.env && set +a\ncaddy run --config ../local_orch/Caddyfile`,
+        notes: `Pass --env-file ../local_orch/local.env --model-base-url ${effectiveUrl} to kit check and eval/run.py.`,
       });
     } else {
       steps.push({
         id: 'oc-3',
         phase: '03. Provider Environment',
-        title: 'Export provider endpoint credentials outside the git repo',
+        title: 'Create external local.env outside the git repo',
         summary:
-          'Keep API keys out of committed harness files unless using a private repo with .env and the ple-submission GitHub App.',
-        command: `export MODEL_BASE_URL="${config.baseUrl}"\nexport MODEL_API_KEY="$${config.apiKeyEnvVar}"\nexport MODEL_NAME="${config.modelId.replace(/^openai-compatible\//, '')}"`,
+          'kit/spec.py reads no API keys from the submission repo; pass provider credentials via --env-file ../local_orch/local.env.',
+        command: `cp ../local_orch/local.env.example ../local_orch/local.env\n# Edit ../local_orch/local.env with your ${config.apiKeyEnvVar} (never commit inside ${repoDir})`,
       });
     }
+
+    const cliFlags =
+      config.providerRoute === 'google-cloud'
+        ? ''
+        : ` --env-file ../local_orch/local.env --model-base-url "${
+            config.providerRoute === 'local-llamacpp' && config.llamaTopology !== 'kaggle-tunnel'
+              ? 'http://localhost:8090/v1'
+              : config.providerRoute === 'local-llamacpp'
+                ? config.localTunnelUrl
+                : config.baseUrl
+          }"`;
 
     steps.push(
       {
@@ -126,7 +136,7 @@ export function buildRunbookSteps(config: SubmissionConfig): RunbookStep[] {
         title: 'Run kit check with cancellation verification',
         summary:
           'Builds the linux/amd64 serve container, scans for leaked keys, verifies 0.0.0.0:$PORT binding within 120s, and tests cancel handling.',
-        command: `uv run python -m kit check ${repoDir} --cancel-test`,
+        command: `uv run python -m kit check ${repoDir}${cliFlags} --cancel-test`,
       },
       {
         id: 'dk-5',
@@ -134,8 +144,8 @@ export function buildRunbookSteps(config: SubmissionConfig): RunbookStep[] {
         title: 'Run eval/run.py to populate artifacts/',
         summary:
           'Executes every dev task and writes artifacts/ plus manifest.json hashes. Re-run any single failed task with --tasks <id>.',
-        command: `uv run python eval/run.py ${repoDir}`,
-        notes: 'Every dev task with missing or unusable artifacts scores 0.',
+        command: `uv run python eval/run.py ${repoDir}${cliFlags}`,
+        notes: 'Every dev task with missing or unusable artifacts scores 0. For local-model runs, set JUDGE_BASE_URL or MODEL_PROXY_URL if you want a separate LLM judge.',
       },
       {
         id: 'dk-6',
