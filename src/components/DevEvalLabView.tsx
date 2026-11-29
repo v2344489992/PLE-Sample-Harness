@@ -140,20 +140,23 @@ export function DevEvalLabView({
       finalMessage: string;
       deliverableCount: number;
       usable: boolean;
+      failureCategory?: FailureCategory;
+      failureReason?: string;
     }
   ) => {
     const existing = tasks.find((t) => t.id === taskId);
     const updatedRecord: DevTaskRecord = {
       id: taskId,
-      domain: existing?.domain || 'Structural',
+      domain: existing?.domain || inferDomain(taskId),
       title: existing?.title || taskId.replace(/[-_]/g, ' '),
       status: summary.usable ? 'usable' : 'missing',
-      score: summary.usable ? 1.0 : 0.0,
+      // Live 1-task runs verify deliverable creation only; true 0-1 benchmark scores come from eval/run.py manifest.json
+      score: summary.usable ? null : 0.0,
       tokensUsed: summary.tokensUsed,
       runtimeSec: summary.runtimeSec,
       deliverableCount: summary.deliverableCount,
-      finalMessagePreview: summary.finalMessage.slice(0, 200),
-      failureCategory: existing?.failureCategory || 'None',
+      finalMessagePreview: (summary.failureReason ? `[${summary.failureCategory || 'None'}] ${summary.failureReason} — ` : '') + summary.finalMessage.slice(0, 180),
+      failureCategory: summary.failureCategory ?? existing?.failureCategory ?? 'None',
       source: 'nim-live',
     };
     if (existing) {
@@ -293,7 +296,7 @@ export function DevEvalLabView({
               </div>
 
               <div className="inline-flex p-0.5 bg-[#111A2B] border border-slate-800 rounded-md">
-                {(['all', 'usable', 'untested', 'failed'] as const).map((st) => (
+                {(['all', 'usable', 'missing', 'untested', 'failed'] as const).map((st) => (
                   <button
                     key={st}
                     type="button"
@@ -354,7 +357,18 @@ export function DevEvalLabView({
                           {t.status}
                         </td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-200">
-                          {t.score !== null ? t.score.toFixed(2) : '—'}
+                          {t.score !== null ? (
+                            t.score.toFixed(2)
+                          ) : t.status === 'usable' ? (
+                            <span
+                              title="Deliverable written in live test; run eval/run.py & Import artifacts/ for verified grader score"
+                              className="text-amber-300/90"
+                            >
+                              Ungraded
+                            </span>
+                          ) : (
+                            '—'
+                          )}
                         </td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
                           {t.tokensUsed !== null ? t.tokensUsed.toLocaleString() : '—'}

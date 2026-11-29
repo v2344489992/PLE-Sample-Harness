@@ -903,6 +903,53 @@ pydantic==2.10.6
 `;
 }
 
+function resolveDockerModelBaseUrl(c: SubmissionConfig): string {
+  if (c.providerRoute === 'local-llamacpp') {
+    if (c.executionPattern === 'kaggle-pattern-a' || c.llamaTopology === 'kaggle-tunnel') {
+      return c.localTunnelUrl;
+    }
+    return 'http://host.docker.internal:8080/v1';
+  }
+  if (c.executionPattern === 'kaggle-pattern-a') {
+    return c.localTunnelUrl;
+  }
+  return c.baseUrl;
+}
+
+export function buildLlamaServerCommand(c: SubmissionConfig): string {
+  const modelSourceFlag =
+    c.llamaModelSource === 'local-gguf'
+      ? `-m "${c.llamaGgufPath || `./models/${c.modelId.split('/').pop() || 'model'}.gguf`}"`
+      : `-hf "${c.llamaHfRepo || 'ggml-org/gemma-4-26B-A4B-it-GGUF:Q4_K_M'}"`;
+
+  const lines = [
+    'llama-server \\',
+    `  ${modelSourceFlag} \\`,
+    `  -c ${c.llamaContextSize} \\`,
+    `  -ngl ${c.llamaGpuLayers} \\`,
+  ];
+
+  if (c.llamaCpuMoe) {
+    lines.push('  --cpu-moe \\');
+    if (c.llamaNCpuMoe && c.llamaNCpuMoe > 0) {
+      lines.push(`  --n-cpu-moe ${c.llamaNCpuMoe} \\`);
+    }
+  }
+
+  lines.push(`  -ctk ${c.llamaKvCacheType} -ctv ${c.llamaKvCacheType} \\`);
+
+  if (c.llamaFlashAttn) {
+    lines.push('  -fa on \\');
+  }
+  if (c.llamaJinja) {
+    lines.push('  --jinja \\');
+  }
+
+  lines.push('  --host 0.0.0.0 \\');
+  lines.push('  --port 8080');
+  return lines.join('\n');
+}
+
 function buildEnvExample(c: SubmissionConfig): string {
   if (c.providerRoute === 'google-cloud') {
     return `# Runtime-injected by PLE eval container (never commit real secrets)
@@ -923,16 +970,18 @@ MODEL_API_KEY=REPLACE_WITH_${c.apiKeyEnvVar}
 MODEL_NAME=${c.modelId.replace(/^openai-compatible\//, '')}
 `;
   }
-  return `# OpenAI-compatible self-hosted llama.cpp / vLLM route
-MODEL_BASE_URL=${c.executionPattern === 'kaggle-pattern-a' ? c.localTunnelUrl : c.baseUrl}
+  const effectiveUrl = resolveDockerModelBaseUrl(c);
+  return `# OpenAI-compatible self-hosted llama.cpp route (${c.llamaTopology === 'kaggle-tunnel' ? 'Kaggle cloudflared tunnel' : 'Local Docker host.docker.internal'})
+MODEL_BASE_URL=${effectiveUrl}
 MODEL_API_KEY=dummy-local-key
 MODEL_NAME=${c.modelId.replace(/^openai-compatible\//, '')}
 `;
 }
 
 function buildDotEnv(c: SubmissionConfig): string {
+  const effectiveUrl = resolveDockerModelBaseUrl(c);
   return `# WARNING: Commit .env ONLY to a PRIVATE repository with the ple-submission GitHub App installed!
-MODEL_BASE_URL=${c.executionPattern === 'kaggle-pattern-a' ? c.localTunnelUrl : c.baseUrl}
+MODEL_BASE_URL=${effectiveUrl}
 MODEL_API_KEY=${c.providerRoute === 'local-llamacpp' ? 'dummy-local-key' : `$\{${c.apiKeyEnvVar}\}`}
 MODEL_NAME=${c.modelId.replace(/^(google-cloud|openai-compatible)\//, '')}
 `;
@@ -1068,12 +1117,26 @@ if __name__ == "__main__":
 function buildKaggleSetupSh(c: SubmissionConfig): string {
   const modelVal = c.modelId.replace(/^(google-cloud|openai-compatible)\//, '');
   if (c.executionPattern === 'kaggle-pattern-a') {
+    if (c.providerRoute === 'local-llamacpp') {
+      return `#!/usr/bin/env bash
+# Kaggle Pattern A: Run llama-server (Q4 + ${c.llamaKvCacheType} KV cache) on Kaggle GPU + tunnel to Docker host
+set -euo pipefail
+
+# 1. Start llama-server on Kaggle GPU (0.0.0.0:8080)
+${buildLlamaServerCommand(c)} &
+
+# 2. Expose via cloudflared quick tunnel (copy printed https://*.trycloudflare.com URL + append /v1)
+curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+chmod +x cloudflared
+./cloudflared tunnel --url http://127.0.0.1:8080
+`;
+    }
+
     return `#!/usr/bin/env bash
 # Kaggle Pattern A: Run OpenAI-compatible GPU model server on Kaggle + tunnel to Docker host
 set -euo pipefail
 
 # 1. Start vLLM / llama-server on Kaggle GPU (127.0.0.1:8000)
-# Example with vLLM:
 python3 -m vllm.entrypoints.openai.api_server \\
   --model "${modelVal}" \\
   --host 127.0.0.1 --port 8000 \\
@@ -1119,6 +1182,12 @@ kill "$SERVER_PID" 2>/dev/null || true
 }
 
 function buildDockerEvalSh(c: SubmissionConfig): string {
+  const effectiveUrl = resolveDockerModelBaseUrl(c);
+  const linuxHostTip =
+    c.providerRoute === 'local-llamacpp' && c.llamaTopology === 'local-docker' && c.executionPattern !== 'kaggle-pattern-a'
+      ? `# Note: On Linux Docker Engine, ensure container->host access works via --add-host=host.docker.internal:host-gateway\n`
+      : '';
+
   const proxyBlock =
     c.providerRoute === 'google-cloud'
       ? `# Start local Vertex AI proxy (billed to your project locally; free on eval server)
@@ -1128,8 +1197,8 @@ export MODEL_PROXY_KEY="local-proxy-secret"
 ./kit/model_proxy/start.sh &
 `
       : `# Export provider credentials outside the git repo before eval/run.py
-export MODEL_BASE_URL="${c.executionPattern === 'kaggle-pattern-a' ? c.localTunnelUrl : c.baseUrl}"
-export MODEL_API_KEY="\${${c.apiKeyEnvVar}}"
+${linuxHostTip}export MODEL_BASE_URL="${effectiveUrl}"
+export MODEL_API_KEY="${c.providerRoute === 'local-llamacpp' ? 'dummy-local-key' : `\${${c.apiKeyEnvVar}}`}"
 export MODEL_NAME="${c.modelId.replace(/^(google-cloud|openai-compatible)\//, '')}"
 `;
 
@@ -1151,10 +1220,10 @@ ${proxyBlock}
 uv run python -m kit check ../${c.name} --cancel-test
 
 # 4. Run full dev set (writes ../${c.name}/artifacts/)
-# Tip: rerun a single failed task with: uv run python eval/run.py ../${c.name} --tasks <task_id>
+# Tip: test 1 task first with: uv run python eval/run.py ../${c.name} --tasks <task_id>
 uv run python eval/run.py ../${c.name}
 
-# 5. Verify artifacts & manifest hashes (expect all dev tasks usable, zero REFUSED lines)
+# 5. Verify artifacts & manifest hashes (expect all 29 dev tasks usable, zero REFUSED lines)
 uv run python -m kit artifacts ../${c.name}
 
 # 6. Commit harness + artifacts together in one commit
@@ -1165,16 +1234,13 @@ uv run python -m kit check ../${c.name}
 }
 
 function buildLlamaServerSh(c: SubmissionConfig): string {
+  const modelSlug = c.modelId.replace(/^(google-cloud|openai-compatible)\//, '');
   return `#!/usr/bin/env bash
-# Launch local llama.cpp server with Jinja tool-calling template (keep outside submission repo)
+# Launch llama-server for ${modelSlug} (Q4 weights, ${c.llamaKvCacheType} KV cache, -c ${c.llamaContextSize})
+# Keep strictly outside ../${c.name} so artifacts/manifest.json hashes stay clean.
 set -euo pipefail
 
-llama-server \\
-  --model ./models/${c.modelId.split('/').pop() || 'model'}.gguf \\
-  --jinja \\
-  -c ${c.llamaContextSize} \\
-  --host 0.0.0.0 \\
-  --port 8080
+${buildLlamaServerCommand(c)}
 `;
 }
 
@@ -1389,7 +1455,7 @@ export function generateRepositoryFiles(config: SubmissionConfig): GeneratedFile
       zone: 'external',
       path: 'local_orch/start_llama_server.sh',
       language: 'bash',
-      purpose: 'Launches llama-server with --jinja and high context outside the hashed submission repo.',
+      purpose: 'Launches llama-server with Q4 weights, quantized KV cache, --cpu-moe, and --jinja outside the hashed repo.',
       content: buildLlamaServerSh(config),
     });
   }

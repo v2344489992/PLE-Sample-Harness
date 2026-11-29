@@ -1,10 +1,12 @@
-import { AlertTriangle, CheckCircle2, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, Copy, ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
-import { PROVIDER_PRESETS } from '../engine/presets';
+import { buildLlamaServerCommand } from '../engine/generator';
+import { getLlamaSpecForModel, LLAMA_MODEL_SPECS, PROVIDER_PRESETS } from '../engine/presets';
 import {
   AuditFinding,
   ExecutionPattern,
   HarnessArchitecture,
+  LlamaKvCacheType,
   ProviderRoute,
   SubmissionConfig,
   ThinkingLevel,
@@ -47,10 +49,12 @@ export function ConfiguratorView({
   onNavigateView,
 }: ConfiguratorViewProps) {
   const [auditFilter, setAuditFilter] = useState<'all' | 'issues' | 'pass'>('all');
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const handleProviderSwitch = (route: ProviderRoute) => {
     const preset = PROVIDER_PRESETS[route];
     const isClaude = preset.defaultModelId.toLowerCase().includes('claude');
+    const llamaSpec = route === 'local-llamacpp' ? getLlamaSpecForModel(preset.defaultModelId) : null;
     onChange({
       providerRoute: route,
       modelId: preset.defaultModelId,
@@ -59,6 +63,34 @@ export function ConfiguratorView({
       enablePromptCaching: isClaude,
       omitSamplingParams: isClaude,
       maxTokens: isClaude ? 32000 : 16384,
+      ...(llamaSpec
+        ? {
+            llamaHfRepo: llamaSpec.hfRepoQ4,
+            llamaGgufPath: llamaSpec.ggufFilenameQ4,
+            llamaContextSize: llamaSpec.defaultContext,
+            llamaCpuMoe: llamaSpec.defaultCpuMoe,
+            llamaKvCacheType: 'q4_0',
+          }
+        : {}),
+    });
+  };
+
+  const applyLlamaModelSpec = (specKey: 'gemma4-26b-a4b' | 'inkling-2-mini') => {
+    const spec = LLAMA_MODEL_SPECS[specKey];
+    if (!spec) return;
+    onChange({
+      providerRoute: 'local-llamacpp',
+      modelId: spec.modelApi,
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      apiKeyEnvVar: 'MODEL_API_KEY',
+      llamaHfRepo: spec.hfRepoQ4,
+      llamaGgufPath: spec.ggufFilenameQ4,
+      llamaContextSize: spec.defaultContext,
+      llamaCpuMoe: spec.defaultCpuMoe,
+      llamaNCpuMoe: null,
+      llamaKvCacheType: 'q4_0',
+      llamaFlashAttn: true,
+      llamaJinja: true,
     });
   };
 
@@ -77,6 +109,15 @@ export function ConfiguratorView({
   });
 
   const activeProvider = PROVIDER_PRESETS[config.providerRoute];
+  const activeLlamaSpec = getLlamaSpecForModel(config.modelId);
+  const showLlamaPanel = config.providerRoute === 'local-llamacpp' || config.executionPattern === 'kaggle-pattern-a';
+  const llamaCommandPreview = buildLlamaServerCommand(config);
+
+  const handleCopyLlamaCmd = async () => {
+    await navigator.clipboard.writeText(llamaCommandPreview);
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 1500);
+  };
 
   return (
     <div className="max-w-6xl mx-auto px-5 py-7 lg:px-8">
@@ -227,7 +268,14 @@ export function ConfiguratorView({
                     <button
                       key={m}
                       type="button"
-                      onClick={() => onChange({ modelId: m })}
+                      onClick={() => {
+                        const spec = config.providerRoute === 'local-llamacpp' ? getLlamaSpecForModel(m) : null;
+                        if (spec) {
+                          applyLlamaModelSpec(spec.id as 'gemma4-26b-a4b' | 'inkling-2-mini');
+                        } else {
+                          onChange({ modelId: m });
+                        }
+                      }}
                       className="text-[11px] font-mono text-amber-400/90 hover:text-amber-300 underline underline-offset-2"
                     >
                       {m.split('/').slice(-1)[0]}
@@ -266,10 +314,311 @@ export function ConfiguratorView({
                   />
                   <p className="text-[11px] text-slate-400 mt-1.5">
                     Key variable: <span className="font-mono text-slate-300">{config.apiKeyEnvVar}</span>
+                    {config.providerRoute === 'local-llamacpp' && config.llamaTopology === 'local-docker' && (
+                      <span> · Docker uses <span className="font-mono text-amber-300">host.docker.internal:8080/v1</span></span>
+                    )}
                   </p>
                 </div>
               )}
             </div>
+
+            {showLlamaPanel && (
+              <div className="mt-5 pt-5 border-t border-slate-800/80 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs font-semibold text-slate-100">
+                      llama-server Tuning Panel (Q4 Weights &amp; Quantized KV Cache)
+                    </h3>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      {activeLlamaSpec
+                        ? activeLlamaSpec.notes
+                        : 'Configure Q4 GGUF weights, context window, KV cache quantization, and --cpu-moe offloading.'}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {(['gemma4-26b-a4b', 'inkling-2-mini'] as const).map((key) => {
+                      const spec = LLAMA_MODEL_SPECS[key];
+                      const active = activeLlamaSpec?.id === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => applyLlamaModelSpec(key)}
+                          className={`px-2.5 py-1.5 text-[11px] font-medium rounded border transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-amber-500/15 border-amber-500/60 text-amber-300'
+                              : 'bg-[#0B111E] border-slate-800 text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          {spec.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Topology + Model Source */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <span className="block text-[11px] font-medium text-slate-300 mb-1.5">
+                      Deployment Topology
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#0B111E] border border-slate-800 rounded-md">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChange({
+                            llamaTopology: 'local-docker',
+                            executionPattern:
+                              config.executionPattern === 'kaggle-pattern-a' ? 'docker-host' : config.executionPattern,
+                          })
+                        }
+                        className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors ${
+                          config.llamaTopology === 'local-docker'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-400 hover:text-slate-100'
+                        }`}
+                      >
+                        Local Docker Host
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChange({
+                            llamaTopology: 'kaggle-tunnel',
+                            executionPattern: 'kaggle-pattern-a',
+                          })
+                        }
+                        className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors ${
+                          config.llamaTopology === 'kaggle-tunnel'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-400 hover:text-slate-100'
+                        }`}
+                      >
+                        Kaggle + Tunnel
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <span className="block text-[11px] font-medium text-slate-300 mb-1.5">
+                      Q4 Model Source
+                    </span>
+                    <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#0B111E] border border-slate-800 rounded-md">
+                      <button
+                        type="button"
+                        onClick={() => onChange({ llamaModelSource: 'hf' })}
+                        className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors ${
+                          config.llamaModelSource === 'hf'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-400 hover:text-slate-100'
+                        }`}
+                      >
+                        Hugging Face (-hf)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onChange({ llamaModelSource: 'local-gguf' })}
+                        className={`px-2 py-1.5 text-[11px] font-medium rounded transition-colors ${
+                          config.llamaModelSource === 'local-gguf'
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-400 hover:text-slate-100'
+                        }`}
+                      >
+                        Local GGUF (-m)
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Source Repo / Path */}
+                <div>
+                  <label htmlFor="llama-source-val" className="block text-[11px] font-medium text-slate-300 mb-1.5">
+                    {config.llamaModelSource === 'hf'
+                      ? 'Hugging Face Q4 GGUF Repo (-hf)'
+                      : 'Local Q4 GGUF File Path (-m)'}
+                  </label>
+                  <input
+                    id="llama-source-val"
+                    type="text"
+                    value={config.llamaModelSource === 'hf' ? config.llamaHfRepo : config.llamaGgufPath}
+                    onChange={(e) =>
+                      config.llamaModelSource === 'hf'
+                        ? onChange({ llamaHfRepo: e.target.value })
+                        : onChange({ llamaGgufPath: e.target.value })
+                    }
+                    className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+
+                {/* Context, GPU Layers, KV Cache */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label htmlFor="llama-ctx-main" className="text-[11px] font-medium text-slate-300">
+                        Context (<span className="font-mono">-c</span>)
+                      </label>
+                      {activeLlamaSpec && (
+                        <div className="flex items-center gap-2 text-[10px] font-mono">
+                          <button
+                            type="button"
+                            onClick={() => onChange({ llamaContextSize: activeLlamaSpec.defaultContext })}
+                            className="text-amber-400 hover:text-amber-300 underline"
+                          >
+                            {Math.round(activeLlamaSpec.defaultContext / 1024)}k
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onChange({ llamaContextSize: activeLlamaSpec.maxContext })}
+                            className="text-slate-400 hover:text-slate-200 underline"
+                          >
+                            Max {activeLlamaSpec.maxContext === 1048576 ? '1M' : `${Math.round(activeLlamaSpec.maxContext / 1024)}k`}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <input
+                      id="llama-ctx-main"
+                      type="number"
+                      min={8192}
+                      max={activeLlamaSpec?.maxContext || 1048576}
+                      step={4096}
+                      value={config.llamaContextSize}
+                      onChange={(e) =>
+                        onChange({ llamaContextSize: Math.max(8192, Number(e.target.value) || 131072) })
+                      }
+                      className="w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="llama-ngl" className="block text-[11px] font-medium text-slate-300 mb-1">
+                      GPU Layers (<span className="font-mono">-ngl</span>)
+                    </label>
+                    <input
+                      id="llama-ngl"
+                      type="number"
+                      min={0}
+                      max={999}
+                      value={config.llamaGpuLayers}
+                      onChange={(e) => onChange({ llamaGpuLayers: Math.max(0, Number(e.target.value) || 0) })}
+                      className="w-full px-2.5 py-2 text-xs font-mono tabular-nums bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="llama-kv" className="block text-[11px] font-medium text-slate-300 mb-1">
+                      KV Cache (<span className="font-mono">-ctk / -ctv</span>)
+                    </label>
+                    <select
+                      id="llama-kv"
+                      value={config.llamaKvCacheType}
+                      onChange={(e) => onChange({ llamaKvCacheType: e.target.value as LlamaKvCacheType })}
+                      className="w-full px-2.5 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
+                    >
+                      <option value="q4_0">q4_0 (Q4 KV)</option>
+                      <option value="q8_0">q8_0 (Q8 KV)</option>
+                      <option value="f16">f16 (Unquantized)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {/* Boolean Flags + --cpu-moe */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={config.llamaCpuMoe}
+                      onChange={(e) => onChange({ llamaCpuMoe: e.target.checked })}
+                      className="mt-0.5 accent-amber-500 rounded"
+                    />
+                    <span>
+                      <span className="block text-xs font-medium text-slate-200 font-mono">
+                        --cpu-moe
+                      </span>
+                      <span className="block text-[11px] text-slate-400">
+                        Offload MoE FFN experts to CPU RAM (recommended for Gemma 4 26B-A4B).
+                      </span>
+                    </span>
+                  </label>
+
+                  {config.llamaCpuMoe && (
+                    <div>
+                      <label htmlFor="llama-ncpu" className="block text-[11px] text-slate-300 mb-1">
+                        Optional <span className="font-mono">--n-cpu-moe</span> layer count
+                      </label>
+                      <input
+                        id="llama-ncpu"
+                        type="number"
+                        min={1}
+                        max={64}
+                        value={config.llamaNCpuMoe ?? ''}
+                        placeholder="All MoE layers (blank)"
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          onChange({ llamaNCpuMoe: raw ? Math.max(1, Number(raw)) : null });
+                        }}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
+                  )}
+
+                  <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={config.llamaFlashAttn}
+                      onChange={(e) => onChange({ llamaFlashAttn: e.target.checked })}
+                      className="mt-0.5 accent-amber-500 rounded"
+                    />
+                    <span>
+                      <span className="block text-xs font-medium text-slate-200 font-mono">
+                        -fa on (Flash Attention)
+                      </span>
+                      <span className="block text-[11px] text-slate-400">
+                        Required for fast long-context KV cache quantization.
+                      </span>
+                    </span>
+                  </label>
+
+                  <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={config.llamaJinja}
+                      onChange={(e) => onChange({ llamaJinja: e.target.checked })}
+                      className="mt-0.5 accent-amber-500 rounded"
+                    />
+                    <span>
+                      <span className="block text-xs font-medium text-slate-200 font-mono">
+                        --jinja (Tool Calling)
+                      </span>
+                      <span className="block text-[11px] text-slate-400">
+                        Enables OpenAI <span className="font-mono">tool_calls</span> chat template support.
+                      </span>
+                    </span>
+                  </label>
+                </div>
+
+                {/* Live Command Preview */}
+                <div className="bg-[#0B111E] border border-slate-800 rounded-md overflow-hidden">
+                  <div className="px-3 py-2 border-b border-slate-800/80 flex items-center justify-between">
+                    <span className="text-[11px] font-mono text-slate-400">
+                      local_orch/start_llama_server.sh command preview
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyLlamaCmd}
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-amber-300"
+                    >
+                      {copiedCmd ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedCmd ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                  <pre className="p-3 text-[11px] font-mono text-amber-300/95 overflow-x-auto leading-relaxed">
+                    {llamaCommandPreview}
+                  </pre>
+                </div>
+              </div>
+            )}
           </section>
 
           {/* 3. Execution Pattern */}

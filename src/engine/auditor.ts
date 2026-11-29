@@ -1,4 +1,5 @@
 import { AuditFinding, GeneratedFile, SubmissionConfig } from '../types/ple';
+import { getLlamaSpecForModel } from './presets';
 
 const NAME_REGEX = /^[a-z0-9-]{2,39}$/;
 
@@ -77,17 +78,70 @@ export function auditSubmission(
       focusSection: 'provider',
     });
   } else {
+    const dockerEndpoint =
+      config.llamaTopology === 'kaggle-tunnel' || config.executionPattern === 'kaggle-pattern-a'
+        ? config.localTunnelUrl
+        : 'http://host.docker.internal:8080/v1';
+
     findings.push({
       id: 'local-server-reachability',
       severity: 'warn',
       ruleSource: 'kaggle',
-      title: 'Self-hosted server cannot be reached by Stage 2 eval',
-      detail:
-        'Local llama.cpp / vLLM is great for protocol debugging or Pattern A dev artifacts, but hidden test evaluation runs on isolated Google servers.',
+      title: 'Local llama.cpp target must switch to google-cloud/* for Stage 2',
+      detail: `Configured for ${config.llamaTopology === 'kaggle-tunnel' ? 'Kaggle GPU + cloudflared tunnel' : 'Local Docker host (host.docker.internal:8080/v1)'} at ${dockerEndpoint}. Great for dev artifacts and Stage 1 comparison, but Stage 2 hidden eval runs on isolated Google servers.`,
       remediation:
-        'Confirm docs/local-models.md for egress proxy rules, and switch model_api to an allowed endpoint before your final Stage 2 commit.',
+        'Verify docs/local-models.md egress proxy rules for Docker eval, and switch model_api to google-cloud/<id> before your Stage 2 commit.',
       focusSection: 'provider',
     });
+
+    if (config.llamaJinja) {
+      findings.push({
+        id: 'llamacpp-jinja-ok',
+        severity: 'pass',
+        ruleSource: 'kit check',
+        title: 'llama-server --jinja tool calling enabled',
+        detail:
+          'OpenAI-compatible /v1/chat/completions tool_calls parsing requires --jinja on llama-server.',
+        remediation: 'No action needed.',
+        focusSection: 'provider',
+      });
+    } else {
+      findings.push({
+        id: 'llamacpp-jinja-missing',
+        severity: 'fail',
+        ruleSource: 'kit check',
+        title: 'llama-server --jinja flag is disabled',
+        detail:
+          'Without --jinja, llama-server cannot parse OpenAI-style function/tool calls for exec, read_file, and write_file.',
+        remediation: 'Enable --jinja in the llama-server Tuning Panel.',
+        focusSection: 'provider',
+      });
+    }
+
+    const llamaSpec = getLlamaSpecForModel(config.modelId);
+    if (llamaSpec) {
+      if (config.llamaContextSize > llamaSpec.maxContext) {
+        findings.push({
+          id: 'llamacpp-ctx-exceeded',
+          severity: 'fail',
+          ruleSource: 'kit check',
+          title: `Context window exceeds ${llamaSpec.label} maximum`,
+          detail: `Configured -c ${config.llamaContextSize.toLocaleString()} exceeds ${llamaSpec.maxContext.toLocaleString()} max tokens for ${llamaSpec.id} (default ${llamaSpec.defaultContext.toLocaleString()}).`,
+          remediation: `Lower -c to <= ${llamaSpec.maxContext.toLocaleString()} in the llama-server Tuning Panel.`,
+          focusSection: 'provider',
+        });
+      } else {
+        findings.push({
+          id: 'llamacpp-ctx-ok',
+          severity: 'pass',
+          ruleSource: 'kit check',
+          title: `${llamaSpec.label} context & Q4 KV cache within bounds`,
+          detail: `-c ${config.llamaContextSize.toLocaleString()} / ${llamaSpec.maxContext.toLocaleString()} max with Q4 weights, -ctk ${config.llamaKvCacheType} -ctv ${config.llamaKvCacheType}${config.llamaCpuMoe ? ', and --cpu-moe offload' : ''}.`,
+          remediation: 'No action needed.',
+          focusSection: 'provider',
+        });
+      }
+    }
   }
 
   // 3. Claude Opus 5.5 caching and parameter discipline

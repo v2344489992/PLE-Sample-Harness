@@ -50,7 +50,12 @@ function loadSavedTasks(): DevTaskRecord[] {
     const raw = localStorage.getItem(TASKS_STORAGE_KEY);
     if (!raw) return OFFLINE_29_DEV_TASKS;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : OFFLINE_29_DEV_TASKS;
+    if (!Array.isArray(parsed) || parsed.length === 0) return OFFLINE_29_DEV_TASKS;
+    return (parsed as DevTaskRecord[]).map((t) =>
+      t.source === 'nim-live' && t.status === 'usable' && t.score === 1
+        ? { ...t, score: null }
+        : t
+    );
   } catch {
     return OFFLINE_29_DEV_TASKS;
   }

@@ -54,7 +54,8 @@ export function Sidebar({
               config.architecture === (preset.patch.architecture ?? config.architecture) &&
               config.providerRoute === (preset.patch.providerRoute ?? config.providerRoute) &&
               config.executionPattern ===
-                (preset.patch.executionPattern ?? config.executionPattern);
+                (preset.patch.executionPattern ?? config.executionPattern) &&
+              (!preset.patch.modelId || config.modelId === preset.patch.modelId);
 
             return (
               <button

@@ -12,6 +12,12 @@ export type ExecutionPattern = 'docker-host' | 'kaggle-pattern-a' | 'kaggle-patt
 
 export type ThinkingLevel = 'high' | 'medium' | 'low';
 
+export type LlamaTopology = 'local-docker' | 'kaggle-tunnel';
+
+export type LlamaModelSource = 'hf' | 'local-gguf';
+
+export type LlamaKvCacheType = 'q4_0' | 'q8_0' | 'f16';
+
 export interface SubmissionConfig {
   name: string;
   architecture: HarnessArchitecture;
@@ -36,6 +42,16 @@ export interface SubmissionConfig {
   privateRepoConfirmed: boolean;
   localTunnelUrl: string;
   llamaContextSize: number;
+  llamaTopology: LlamaTopology;
+  llamaModelSource: LlamaModelSource;
+  llamaHfRepo: string;
+  llamaGgufPath: string;
+  llamaGpuLayers: number;
+  llamaCpuMoe: boolean;
+  llamaNCpuMoe: number | null;
+  llamaKvCacheType: LlamaKvCacheType;
+  llamaFlashAttn: boolean;
+  llamaJinja: boolean;
   harnessNote: string;
   systemPrompt: string;
 }

@@ -115,6 +115,44 @@ export function Stage1WriteupView({
     });
   };
 
+  const addLlamaBaselineModel = (kind: 'gemma4-26b-a4b' | 'inkling-2-mini') => {
+    if (state.models.some((m) => m.id === kind)) return;
+    const preset =
+      kind === 'gemma4-26b-a4b'
+        ? {
+            id: 'gemma4-26b-a4b',
+            label: 'Gemma 4 26B-A4B (Q4 llama.cpp)',
+            modelApi: 'openai-compatible/gemma4-26b-a4b',
+            isStage2Target: false,
+            tasksPassed: 0,
+            totalTasks: 29,
+            avgScore: 0,
+            meanTokensPerTask: 48000,
+            estimatedCostUsd: 0,
+            sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+            modelSpecificNotes:
+              'Q4_K_M weights + q4_0 KV cache (-c 131072 / 262144 max) + --cpu-moe + --jinja; zero API cost locally.',
+          }
+        : {
+            id: 'inkling-2-mini',
+            label: 'Inkling-2-Mini (Q4 llama.cpp)',
+            modelApi: 'openai-compatible/inkling-2-mini',
+            isStage2Target: false,
+            tasksPassed: 0,
+            totalTasks: 29,
+            avgScore: 0,
+            meanTokensPerTask: 36000,
+            estimatedCostUsd: 0,
+            sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+            modelSpecificNotes:
+              'Q4_K_M weights + q4_0 KV cache (-c 262144 / 1M max) + -fa on + --jinja; fast iteration baseline.',
+          };
+    onChangeState({
+      ...state,
+      models: [...state.models, preset],
+    });
+  };
+
   const addAblation = () => {
     onChangeState({
       ...state,
@@ -620,14 +658,34 @@ export function Stage1WriteupView({
                   <span className="font-mono text-slate-200">google-cloud/claude-opus-5-5</span>.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={addModel}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md self-start"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Model</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => addLlamaBaselineModel('gemma4-26b-a4b')}
+                  disabled={state.models.some((m) => m.id === 'gemma4-26b-a4b')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#0B111E] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-45 text-amber-300 rounded-md"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Gemma 4 26B-A4B (Q4)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => addLlamaBaselineModel('inkling-2-mini')}
+                  disabled={state.models.some((m) => m.id === 'inkling-2-mini')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#0B111E] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-45 text-amber-300 rounded-md"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Inkling-2-Mini (Q4)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={addModel}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Model</span>
+                </button>
+              </div>
             </div>
 
             {!isStage2ModelValid && (
@@ -692,21 +750,38 @@ export function Stage1WriteupView({
                     </label>
                   </div>
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs items-center">
                     <input
                       type="text"
                       value={m.sharedImprovements}
                       onChange={(e) => updateModel(m.id, { sharedImprovements: e.target.value })}
                       placeholder="Changes that helped every model..."
-                      className="px-2.5 py-1.5 bg-[#111A2B] border border-slate-800 rounded text-slate-300"
+                      className="md:col-span-5 px-2.5 py-1.5 bg-[#111A2B] border border-slate-800 rounded text-slate-300"
                     />
                     <input
                       type="text"
                       value={m.modelSpecificNotes}
                       onChange={(e) => updateModel(m.id, { modelSpecificNotes: e.target.value })}
                       placeholder="Model-specific behavior / cost trade-off..."
-                      className="px-2.5 py-1.5 bg-[#111A2B] border border-slate-800 rounded text-slate-300"
+                      className="md:col-span-6 px-2.5 py-1.5 bg-[#111A2B] border border-slate-800 rounded text-slate-300"
                     />
+                    <div className="md:col-span-1 text-right">
+                      {state.models.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onChangeState({
+                              ...state,
+                              models: state.models.filter((x) => x.id !== m.id),
+                            })
+                          }
+                          aria-label={`Remove ${m.label}`}
+                          className="p-1.5 text-slate-500 hover:text-red-400"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               ))}

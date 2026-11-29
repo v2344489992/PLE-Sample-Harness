@@ -1,4 +1,5 @@
 import { RunbookStep, SubmissionConfig } from '../types/ple';
+import { buildLlamaServerCommand } from './generator';
 
 export function buildRunbookSteps(config: SubmissionConfig): RunbookStep[] {
   const steps: RunbookStep[] = [];
@@ -64,15 +65,24 @@ export function buildRunbookSteps(config: SubmissionConfig): RunbookStep[] {
     );
 
     if (config.executionPattern === 'kaggle-pattern-a') {
+      const serverCmd =
+        config.providerRoute === 'local-llamacpp'
+          ? `${buildLlamaServerCommand(config)} &\n./cloudflared tunnel --url http://127.0.0.1:8080`
+          : `./cloudflared tunnel --url http://127.0.0.1:8000`;
       steps.push({
         id: 'pa-3',
         phase: '03. Kaggle GPU Model Server',
-        title: 'Serve open-weights model on Kaggle GPUs and open a tunnel',
+        title:
+          config.providerRoute === 'local-llamacpp'
+            ? 'Launch llama-server (Q4 + KV cache) and expose via cloudflared'
+            : 'Serve open-weights model on Kaggle GPUs and open a tunnel',
         summary:
-          'Run vLLM, SGLang, or llama-server --jinja on Kaggle (2xT4) and expose port 8000 via cloudflared or ngrok.',
-        command: `./cloudflared tunnel --url http://127.0.0.1:8000`,
+          config.providerRoute === 'local-llamacpp'
+            ? `Starts llama-server on port 8080 (-c ${config.llamaContextSize.toLocaleString()}, -ctk ${config.llamaKvCacheType} -ctv ${config.llamaKvCacheType}${config.llamaCpuMoe ? ', --cpu-moe' : ''}) and forwards via cloudflared.`
+            : 'Run vLLM, SGLang, or llama-server --jinja on Kaggle (2xT4) and expose port 8000 via cloudflared or ngrok.',
+        command: serverCmd,
         notes:
-          'Check docs/local-models.md for egress proxy allowlisting, and remember to switch model_api to google-cloud/* before final Stage 2 commit if required.',
+          'Copy the printed https://*.trycloudflare.com URL + /v1 into localTunnelUrl, check docs/local-models.md, and switch model_api to google-cloud/* before final Stage 2 commit.',
       });
     } else if (config.providerRoute === 'google-cloud') {
       steps.push({
@@ -82,6 +92,21 @@ export function buildRunbookSteps(config: SubmissionConfig): RunbookStep[] {
         summary:
           'On the official evaluation server google-cloud/* models are free; locally they bill to your Vertex project via the proxy.',
         command: `export VERTEXAI_PROJECT="${config.vertexProject}"\nexport MODEL_PROXY_URL="${config.modelProxyUrl}"\nexport MODEL_PROXY_KEY="local-proxy-secret"\n./kit/model_proxy/start.sh`,
+      });
+    } else if (config.providerRoute === 'local-llamacpp') {
+      const effectiveUrl =
+        config.llamaTopology === 'kaggle-tunnel'
+          ? config.localTunnelUrl
+          : 'http://host.docker.internal:8080/v1';
+      steps.push({
+        id: 'll-3',
+        phase: '03. Local llama-server + Docker Bridge',
+        title: 'Start llama-server outside repo and point Docker containers to host',
+        summary:
+          'Runs Q4 GGUF weights with quantized KV cache on 0.0.0.0:8080 so Harbor Docker containers reach the model via host.docker.internal.',
+        command: `${buildLlamaServerCommand(config)}\n\n# In a second terminal on the Docker host:\nexport MODEL_BASE_URL="${effectiveUrl}"\nexport MODEL_API_KEY="dummy-local-key"\nexport MODEL_NAME="${config.modelId.replace(/^openai-compatible\//, '')}"`,
+        notes:
+          'On Linux Docker Engine, ensure container->host traffic resolves via --add-host=host.docker.internal:host-gateway.',
       });
     } else {
       steps.push({

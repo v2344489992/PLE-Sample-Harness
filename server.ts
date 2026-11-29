@@ -13,6 +13,158 @@ const execFileAsync = promisify(execFile);
 const NIM_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const PORT = Number(process.env.PORT || 3000);
 
+const VALID_FAILURE_CATEGORIES = [
+  'None',
+  'Drawing Callout',
+  'Code Clause',
+  'Unit Error',
+  'Stopped Early',
+  'Solver Setup',
+  'Other',
+] as const;
+type FailureCategory = (typeof VALID_FAILURE_CATEGORIES)[number];
+
+async function fetchSubmissionTemplateReference(taskId: string): Promise<string | null> {
+  if (!/^[a-zA-Z0-9._-]+$/.test(taskId)) return null;
+  try {
+    const url = `https://raw.githubusercontent.com/physical-engineerings-last-exam/submission-template/main/artifacts/${encodeURIComponent(
+      taskId
+    )}/final_message.md`;
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': 'ple-submission-workbench' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) return null;
+    const text = (await resp.text()).trim();
+    return text ? text.slice(0, 3000) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function classifyFailureWithModel(params: {
+  apiKey: string;
+  modelName: string;
+  taskId: string;
+  usable: boolean;
+  deliverablePaths: string[];
+  turnsUsed: number;
+  maxTurns: number;
+  finalMessage: string;
+  templateFinalMessage: string | null;
+  skippedWorkspaceFiles: Array<{ path: string; reason: string }>;
+  trace: Array<{ step: number; type: string; summary: string; payload: unknown }>;
+}): Promise<{ failureCategory: FailureCategory; failureReason: string }> {
+  const {
+    apiKey,
+    modelName,
+    taskId,
+    usable,
+    deliverablePaths,
+    turnsUsed,
+    maxTurns,
+    finalMessage,
+    templateFinalMessage,
+    skippedWorkspaceFiles,
+    trace,
+  } = params;
+
+  const traceExcerpt = trace
+    .slice(-14)
+    .map((t) => {
+      const p = t.payload as Record<string, unknown> | undefined;
+      const out = typeof p?.output === 'string' ? p.output.slice(0, 260) : '';
+      return `#${t.step} [${t.type}] ${t.summary}${out ? ` -> ${out}` : ''}`;
+    })
+    .join('\n');
+
+  const heuristicFallback = (): { failureCategory: FailureCategory; failureReason: string } => {
+    const joined = traceExcerpt.toLowerCase();
+    if (!usable) {
+      if (
+        joined.includes('modulenotfounderror') ||
+        joined.includes('no module named') ||
+        joined.includes('tool error') ||
+        joined.includes('filenotfounderror') ||
+        skippedWorkspaceFiles.length > 0
+      ) {
+        return {
+          failureCategory: 'Solver Setup',
+          failureReason: 'Missing deliverable after Python package/file setup errors or skipped >5MB workspace files.',
+        };
+      }
+      if (turnsUsed >= maxTurns) {
+        return {
+          failureCategory: 'Stopped Early',
+          failureReason: `Reached ${turnsUsed}/${maxTurns} sandbox turns before writing deliverable.`,
+        };
+      }
+      return {
+        failureCategory: 'Other',
+        failureReason: 'Agent finished without writing a new or modified deliverable file.',
+      };
+    }
+    return { failureCategory: 'None', failureReason: 'Deliverable file written cleanly within turn budget.' };
+  };
+
+  try {
+    const resp = await fetch(NIM_CHAT_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: modelName,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Classify an engineering agent run into exactly one failureCategory from: ["None", "Drawing Callout", "Code Clause", "Unit Error", "Stopped Early", "Solver Setup", "Other"]. Return ONLY valid JSON with keys "failureCategory" and "failureReason" (1 concise sentence). Use "None" ONLY if usable=true and there were no blocking errors, unit issues, skipped critical files, or turn-limit cutoffs. If templateBaselineFinalMessage is provided, cross-check whether the deliverable format or key conclusion diverged from the reference baseline.',
+          },
+          {
+            role: 'user',
+            content: JSON.stringify({
+              taskId,
+              usable,
+              deliverablePaths,
+              turnsUsed,
+              maxTurns,
+              skippedWorkspaceFiles: skippedWorkspaceFiles.slice(0, 10),
+              finalMessage: finalMessage.slice(0, 400),
+              templateBaselineFinalMessage: templateFinalMessage ? templateFinalMessage.slice(0, 900) : null,
+              recentTrace: traceExcerpt,
+            }),
+          },
+        ],
+        max_tokens: 180,
+        temperature: 0,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+
+    if (!resp.ok) return heuristicFallback();
+    const data = (await resp.json()) as {
+      choices?: Array<{ message?: { content?: string | null } }>;
+    };
+    const raw = (data.choices?.[0]?.message?.content || '').trim();
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return heuristicFallback();
+    const parsed = JSON.parse(jsonMatch[0]) as { failureCategory?: string; failureReason?: string };
+    const matched = VALID_FAILURE_CATEGORIES.find(
+      (c) => c.toLowerCase() === String(parsed.failureCategory || '').trim().toLowerCase()
+    );
+    if (!matched) return heuristicFallback();
+    if (!usable && matched === 'None') return heuristicFallback();
+    return {
+      failureCategory: matched,
+      failureReason: String(parsed.failureReason || '').trim().slice(0, 220) || heuristicFallback().failureReason,
+    };
+  } catch {
+    return heuristicFallback();
+  }
+}
+
 interface NimTaskSeed {
   id: string;
   title: string;
@@ -83,10 +235,14 @@ const TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: 'Read a UTF-8 file relative to workdir.',
+      description: 'Read a UTF-8 file relative to workdir (supports optional offset and limit for large files).',
       parameters: {
         type: 'object',
-        properties: { path: { type: 'string' } },
+        properties: {
+          path: { type: 'string' },
+          offset: { type: 'number', description: 'Optional character offset (default 0)' },
+          limit: { type: 'number', description: 'Optional max characters to read (default 60000, max 120000)' },
+        },
         required: ['path'],
       },
     },
@@ -132,26 +288,335 @@ function resolveConfinedPath(baseDir: string, relativePath: string): string {
   return resolved;
 }
 
-function collectFilesRecursive(baseDir: string, currentDir: string, out: Array<{ path: string; size: number; content: string }>) {
+const HF_DATASET_REPO = 'google/physical-engineerings-last-exam';
+
+interface HfTreeEntry {
+  type?: string;
+  path?: string;
+  size?: number;
+}
+
+interface StreamedHfTask {
+  taskId: string;
+  instruction: string;
+  taskToml: string;
+  workspaceFiles: Array<{ relPath: string; size: number; buffer: Buffer }>;
+  skippedFiles: Array<{ path: string; reason: string }>;
+}
+
+async function streamSingleHfTask(
+  taskId: string,
+  hfToken: string,
+  downloadFiles: boolean = true
+): Promise<StreamedHfTask> {
+  if (!/^[a-zA-Z0-9._-]+$/.test(taskId)) {
+    throw new Error(`Invalid task ID format: ${taskId}`);
+  }
+
+  const treeUrl = `https://huggingface.co/api/datasets/${HF_DATASET_REPO}/tree/main/tasks/${encodeURIComponent(
+    taskId
+  )}?recursive=true`;
+  const treeResp = await fetch(treeUrl, {
+    headers: {
+      Authorization: `Bearer ${hfToken}`,
+      'User-Agent': 'ple-submission-workbench',
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!treeResp.ok) {
+    const errText = await treeResp.text().catch(() => '');
+    throw new Error(
+      `Hugging Face tree request failed (HTTP ${treeResp.status}). Verify HF_TOKEN has read access and you accepted terms on ${HF_DATASET_REPO}. ${errText.slice(0, 200)}`
+    );
+  }
+
+  const entries = (await treeResp.json()) as HfTreeEntry[];
+  const prefix = `tasks/${taskId}/`;
+
+  let instruction = '';
+  let taskToml = '';
+  const workspaceFiles: Array<{ relPath: string; size: number; buffer: Buffer }> = [];
+  const skippedFiles: Array<{ path: string; reason: string }> = [];
+
+  let totalStreamedBytes = 0;
+  const MAX_FILE_BYTES = 100 * 1024 * 1024;
+  const MAX_TOTAL_BYTES = 350 * 1024 * 1024;
+
+  const fetchHfFileBuffer = async (repoPath: string): Promise<Buffer> => {
+    const encodedPath = repoPath
+      .split('/')
+      .map((seg) => encodeURIComponent(seg))
+      .join('/');
+    const fileUrl = `https://huggingface.co/datasets/${HF_DATASET_REPO}/resolve/main/${encodedPath}`;
+    let resp = await fetch(fileUrl, {
+      headers: {
+        Authorization: `Bearer ${hfToken}`,
+        'User-Agent': 'ple-submission-workbench',
+      },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(60000),
+    });
+
+    for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
+      const location = resp.headers.get('location');
+      if (!location) break;
+      const nextUrl = new URL(location, fileUrl);
+      const isHfHost = nextUrl.hostname === 'huggingface.co' || nextUrl.hostname.endsWith('.huggingface.co');
+      resp = await fetch(nextUrl.toString(), {
+        headers: isHfHost
+          ? { Authorization: `Bearer ${hfToken}`, 'User-Agent': 'ple-submission-workbench' }
+          : { 'User-Agent': 'ple-submission-workbench' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(60000),
+      });
+    }
+
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      throw new Error(`Failed streaming ${repoPath} (HTTP ${resp.status}): ${errBody.slice(0, 240)}`);
+    }
+    const ab = await resp.arrayBuffer();
+    return Buffer.from(ab);
+  };
+
+  const toFetch: Array<{ repoPath: string; mappedRel: string; size: number }> = [];
+  let instructionPath: string | null = null;
+  let tomlPath: string | null = null;
+
+  for (const entry of entries) {
+    if (entry.type !== 'file' || !entry.path || !entry.path.startsWith(prefix)) continue;
+    const relFromTask = entry.path.slice(prefix.length);
+    const size = Number(entry.size || 0);
+
+    // Exclude verifier/reference folders so test harnesses never leak solutions
+    if (relFromTask.startsWith('tests/') || relFromTask.startsWith('solution/') || relFromTask === 'environment/Dockerfile') {
+      skippedFiles.push({ path: relFromTask, reason: 'excluded-grader-or-docker' });
+      continue;
+    }
+
+    if (relFromTask === 'instruction.md') {
+      instructionPath = entry.path;
+      continue;
+    }
+
+    if (relFromTask === 'task.toml') {
+      tomlPath = entry.path;
+      continue;
+    }
+
+    if (size > MAX_FILE_BYTES) {
+      skippedFiles.push({ path: relFromTask, reason: `exceeds-${Math.round(MAX_FILE_BYTES / 1048576)}MB-limit` });
+      continue;
+    }
+    if (totalStreamedBytes + size > MAX_TOTAL_BYTES) {
+      skippedFiles.push({ path: relFromTask, reason: `exceeds-${Math.round(MAX_TOTAL_BYTES / 1048576)}MB-stream-cap` });
+      continue;
+    }
+
+    const mappedRel = relFromTask.startsWith('environment/')
+      ? relFromTask.slice('environment/'.length)
+      : relFromTask;
+    if (!mappedRel) continue;
+
+    totalStreamedBytes += size;
+    toFetch.push({ repoPath: entry.path, mappedRel, size });
+  }
+
+  const [instrBuf, tomlBuf] = await Promise.all([
+    instructionPath ? fetchHfFileBuffer(instructionPath) : Promise.resolve(null),
+    tomlPath ? fetchHfFileBuffer(tomlPath) : Promise.resolve(null),
+  ]);
+  if (instrBuf) instruction = instrBuf.toString('utf8').trim();
+  if (tomlBuf) taskToml = tomlBuf.toString('utf8').trim();
+
+  if (downloadFiles) {
+    const BATCH = 6;
+    for (let i = 0; i < toFetch.length; i += BATCH) {
+      const slice = toFetch.slice(i, i + BATCH);
+      const buffers = await Promise.all(slice.map((item) => fetchHfFileBuffer(item.repoPath)));
+      slice.forEach((item, idx) => {
+        workspaceFiles.push({ relPath: item.mappedRel, size: buffers[idx].byteLength, buffer: buffers[idx] });
+      });
+    }
+  } else {
+    for (const item of toFetch) {
+      workspaceFiles.push({ relPath: item.mappedRel, size: item.size, buffer: Buffer.alloc(0) });
+    }
+  }
+
+  return {
+    taskId,
+    instruction,
+    taskToml,
+    workspaceFiles,
+    skippedFiles,
+  };
+}
+
+function isBinaryBuffer(buf: Buffer, filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  if (['.xlsx', '.xlsm', '.xls', '.pdf', '.zip', '.png', '.jpg', '.jpeg', '.dwg', '.bin'].includes(ext)) {
+    return true;
+  }
+  const sample = buf.subarray(0, 512);
+  return sample.includes(0);
+}
+
+function snapshotDirectory(baseDir: string): Map<string, string> {
+  const snaps = new Map<string, string>();
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        const rel = path.relative(baseDir, full).replace(/\\/g, '/');
+        const raw = fs.readFileSync(full);
+        snaps.set(rel, crypto.createHash('sha256').update(raw).digest('hex'));
+      }
+    }
+  };
+  walk(baseDir);
+  return snaps;
+}
+
+function isNewOrModifiedDeliverable(
+  relPath: string,
+  size: number,
+  currentHash: string,
+  initialSnapshots?: Map<string, string>
+): boolean {
+  if (relPath === '.keep' || relPath.endsWith('/.keep') || size === 0) {
+    return false;
+  }
+  if (relPath.endsWith('.py')) {
+    return false;
+  }
+  if (initialSnapshots) {
+    const prev = initialSnapshots.get(relPath);
+    return prev === undefined || prev !== currentHash;
+  }
+  return relPath.startsWith('deliverables/') || relPath.startsWith('output/') || relPath.includes('/output/');
+}
+
+function collectFilesRecursive(
+  baseDir: string,
+  currentDir: string,
+  out: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }>,
+  initialSnapshots?: Map<string, string>
+) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      collectFilesRecursive(baseDir, full, out);
+      collectFilesRecursive(baseDir, full, out, initialSnapshots);
     } else if (entry.isFile()) {
       const rel = path.relative(baseDir, full).replace(/\\/g, '/');
       const raw = fs.readFileSync(full);
+      const hash = crypto.createHash('sha256').update(raw).digest('hex');
+      const isDeliv = isNewOrModifiedDeliverable(rel, raw.byteLength, hash, initialSnapshots);
       out.push({
         path: rel,
         size: raw.byteLength,
-        content: raw.subarray(0, 32768).toString('utf8'),
+        isDeliverable: isDeliv,
+        content: isBinaryBuffer(raw, rel)
+          ? `[Binary file: ${raw.byteLength} bytes]`
+          : raw.subarray(0, 65536).toString('utf8'),
       });
+    }
+  }
+}
+
+async function executeSandboxTool(
+  workdir: string,
+  fnName: string,
+  args: Record<string, unknown>
+): Promise<string> {
+  try {
+    if (fnName === 'list_files') {
+      const listed: Array<{ path: string; size: number; content: string }> = [];
+      collectFilesRecursive(workdir, workdir, listed);
+      return JSON.stringify(listed.map((f) => ({ path: f.path, size: f.size })));
+    }
+    if (fnName === 'read_file') {
+      const rel = String(args.path || '');
+      const target = resolveConfinedPath(workdir, rel);
+      if (!fs.existsSync(target)) {
+        return `ERROR: file not found (${rel})`;
+      }
+      const raw = fs.readFileSync(target);
+      if (isBinaryBuffer(raw, rel)) {
+        return `Binary file (${raw.byteLength} bytes): ${rel}. Do not read as text; inspect/parse via run_python using Python 3.11 standard library (e.g. zipfile + xml.etree.ElementTree for .xlsx).`;
+      }
+      const text = raw.toString('utf8');
+      const offset = Math.max(0, Number(args.offset) || 0);
+      const limit = Math.min(Math.max(Number(args.limit) || 60000, 1000), 120000);
+      const slice = text.slice(offset, offset + limit);
+      if (offset + limit < text.length) {
+        return `${slice}\n\n[Truncated at ${offset + slice.length}/${text.length} chars. Pass offset=${offset + slice.length} to read more.]`;
+      }
+      return slice;
+    }
+    if (fnName === 'write_file') {
+      const rel = String(args.path || '');
+      const target = resolveConfinedPath(workdir, rel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const content = String(args.content || '');
+      fs.writeFileSync(target, content, 'utf8');
+      return `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${rel}`;
+    }
+    if (fnName === 'run_python') {
+      const scriptRel = String(args.script_name || 'solve.py').replace(/[^a-zA-Z0-9._/-]/g, '_');
+      const target = resolveConfinedPath(workdir, scriptRel.endsWith('.py') ? scriptRel : `${scriptRel}.py`);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, String(args.code || ''), 'utf8');
+      const { stdout, stderr } = await execFileAsync('python3', [target], {
+        cwd: workdir,
+        timeout: 30000,
+        shell: false,
+      });
+      return `exit_code=0\n${stdout}${stderr}`.slice(0, 24000);
+    }
+    return `Unknown tool: ${fnName}`;
+  } catch (toolErr) {
+    return `Tool error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`;
+  }
+}
+
+interface SandboxSession {
+  id: string;
+  taskId: string;
+  workdir: string;
+  initialSnapshots: Map<string, string>;
+  createdAt: number;
+}
+
+const SANDBOX_TTL_MS = 15 * 60 * 1000;
+const sandboxSessions = new Map<string, SandboxSession>();
+
+function cleanupExpiredSandboxes() {
+  const now = Date.now();
+  for (const [id, session] of sandboxSessions.entries()) {
+    if (now - session.createdAt > SANDBOX_TTL_MS) {
+      fs.rmSync(session.workdir, { recursive: true, force: true });
+      sandboxSessions.delete(id);
     }
   }
 }
 
 async function runApp() {
   const app = express();
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '16mb' }));
+
+  app.get('/api/ple/template-reference/:taskId', async (req: Request, res: Response) => {
+    const taskId = String(req.params.taskId || '').trim();
+    const text = await fetchSubmissionTemplateReference(taskId);
+    res.json({
+      available: Boolean(text),
+      taskId,
+      finalMessage: text || '',
+    });
+  });
 
   app.get('/api/ple/dev-tasks', async (_req: Request, res: Response) => {
     const discovered: Array<{ id: string; checksum?: string; source: 'github' }> = [];
@@ -184,10 +649,10 @@ async function runApp() {
       notes.push(`submission-template sync skipped: ${err instanceof Error ? err.message : 'network error'}`);
     }
 
-    // 2. Also check google-research/ple dev_set.yaml for task IDs / checksums
+    // 2. Also check google-research/ple eval/dev_set.yaml for task IDs
     try {
       const devSetResp = await fetch(
-        'https://raw.githubusercontent.com/google-research/ple/main/dev_set.yaml',
+        'https://raw.githubusercontent.com/google-research/ple/main/eval/dev_set.yaml',
         {
           headers: { 'User-Agent': 'ple-submission-workbench' },
           signal: AbortSignal.timeout(8000),
@@ -195,7 +660,7 @@ async function runApp() {
       );
       if (devSetResp.ok) {
         const text = await devSetResp.text();
-        const idMatches = text.matchAll(/(?:^|\n)\s*-?\s*(?:id|task_id|name)\s*:\s*["']?([a-zA-Z0-9._-]+)["']?/g);
+        const idMatches = text.matchAll(/(?:^|\n)\s*-\s*id\s*:\s*["']?([a-zA-Z0-9._-]+)["']?/g);
         for (const m of idMatches) {
           const id = m[1];
           if (id && !seen.has(id)) {
@@ -204,7 +669,7 @@ async function runApp() {
           }
         }
       } else {
-        notes.push(`google-research/ple dev_set.yaml returned HTTP ${devSetResp.status}`);
+        notes.push(`google-research/ple eval/dev_set.yaml returned HTTP ${devSetResp.status}`);
       }
     } catch (err) {
       notes.push(`google-research/ple sync skipped: ${err instanceof Error ? err.message : 'network error'}`);
@@ -216,6 +681,42 @@ async function runApp() {
       tasks: discovered,
       notes,
     });
+  });
+
+  app.get('/api/hf/status', (_req: Request, res: Response) => {
+    const token = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    res.json({
+      configured: token.length > 0,
+      repo: HF_DATASET_REPO,
+    });
+  });
+
+  app.get('/api/hf/task/:taskId', async (req: Request, res: Response) => {
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    if (!hfToken) {
+      res.status(400).json({
+        error: 'HF_TOKEN is not configured in server environment. Add HF_TOKEN in AI Studio Settings -> Secrets.',
+      });
+      return;
+    }
+
+    const taskId = String(req.params.taskId || '').trim();
+    try {
+      const streamed = await streamSingleHfTask(taskId, hfToken, false);
+      res.json({
+        ok: true,
+        repo: HF_DATASET_REPO,
+        taskId: streamed.taskId,
+        instruction: streamed.instruction,
+        taskToml: streamed.taskToml,
+        files: streamed.workspaceFiles.map((f) => ({ path: f.relPath, size: f.size })),
+        skippedFiles: streamed.skippedFiles,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed streaming task from Hugging Face.',
+      });
+    }
   });
 
   app.get('/api/nim/status', (_req: Request, res: Response) => {
@@ -258,6 +759,9 @@ async function runApp() {
         : 'You are a physical engineering agent. Inspect workdir, run Python calculations, write exact deliverable files, and summarize deliverables concisely.';
     const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 4096, 256), 8192);
 
+    const streamFromHf = Boolean(body.streamFromHf);
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+
     const tempWorkdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ple-nim-test-'));
     const trace: Array<{
       step: number;
@@ -273,34 +777,68 @@ async function runApp() {
     const startedAt = Date.now();
 
     try {
-      const seedFiles: Record<string, string> = seed
-        ? { ...seed.files }
-        : {
-            'task_input.txt':
-              starterSpec ||
-              `Task ID: ${taskId}\nNote: Official HuggingFace dev dataset files are gated. Provide input specs in Starter Spec or run on Docker host via eval/run.py --tasks ${taskId}.\n`,
-          };
+      let effectiveInstruction = customInstruction;
+      let streamedSummaryNote = '';
+      let streamedSkippedWorkspaceFiles: Array<{ path: string; reason: string }> = [];
 
-      if (seed && starterSpec) {
-        seedFiles['extra_spec.txt'] = starterSpec;
+      if (streamFromHf) {
+        if (!hfToken) {
+          res.status(400).json({
+            error: 'HF_TOKEN is not set in server environment. Add HF_TOKEN in Settings -> Secrets and retry.',
+          });
+          return;
+        }
+        const streamed = await streamSingleHfTask(taskId, hfToken);
+        streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
+          (s) => s.reason !== 'excluded-grader-or-docker'
+        );
+        const rawCustom = typeof body.customInstruction === 'string' ? body.customInstruction.trim() : '';
+        const isPlaceholderInstr = !rawCustom || /^Solve dev task\s+/i.test(rawCustom);
+        if (streamed.instruction && isPlaceholderInstr) {
+          effectiveInstruction = streamed.instruction;
+        }
+        for (const wf of streamed.workspaceFiles) {
+          const dest = resolveConfinedPath(tempWorkdir, wf.relPath);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, wf.buffer);
+        }
+        if (starterSpec) {
+          const dest = resolveConfinedPath(tempWorkdir, 'extra_spec.txt');
+          fs.writeFileSync(dest, starterSpec, 'utf8');
+        }
+        streamedSummaryNote = ` (streamed ${streamed.workspaceFiles.length} workspace file(s) from ${HF_DATASET_REPO})`;
+      } else {
+        const seedFiles: Record<string, string> = seed
+          ? { ...seed.files }
+          : {
+              'task_input.txt':
+                starterSpec ||
+                `Task ID: ${taskId}\nNote: Official HuggingFace dev dataset files are gated. Enable HF Streaming or provide input specs in Starter Spec.\n`,
+            };
+
+        if (seed && starterSpec) {
+          seedFiles['extra_spec.txt'] = starterSpec;
+        }
+
+        for (const [relPath, fileContent] of Object.entries(seedFiles)) {
+          const dest = resolveConfinedPath(tempWorkdir, relPath);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, fileContent, 'utf8');
+        }
       }
 
-      for (const [relPath, fileContent] of Object.entries(seedFiles)) {
-        const dest = resolveConfinedPath(tempWorkdir, relPath);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, fileContent, 'utf8');
-      }
+      const initialSnapshots = snapshotDirectory(tempWorkdir);
 
       trace.push({
         step: 1,
         direction: 'orchestrator->harness',
         type: 'task',
-        summary: `Initialized isolated workdir for ${taskId} using ${modelName}`,
+        summary: `Initialized isolated workdir for ${taskId} using ${modelName}${streamedSummaryNote}`,
         payload: {
           type: 'task',
           protocol: 1,
           session: taskId,
-          instruction: customInstruction,
+          instruction: effectiveInstruction.slice(0, 1200),
           workdir: '/app',
         },
       });
@@ -309,12 +847,14 @@ async function runApp() {
         { role: 'system', content: systemPrompt },
         {
           role: 'user',
-          content: `Current working directory: . (use relative paths such as beam_spec.json and deliverables/beam_report.json inside Python scripts; create parent directories with os.makedirs(..., exist_ok=True)).\nTask Instruction:\n${customInstruction}\n\nUse the provided tools to inspect files, verify calculations in Python, write the requested deliverable, and finish with a concise summary naming each deliverable path.`,
+          content: `Current working directory: . (Important: if task instructions reference absolute paths like '/filesystem/...' or '/app/...', strip the leading '/' in Python scripts and use relative paths such as 'filesystem/...' from CWD '.'; create parent directories with os.makedirs(..., exist_ok=True)).\nSandbox Environment: Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools to inspect files (start with list_files), verify calculations in Python, write every requested deliverable file to the exact relative path, and finish with a concise summary naming each deliverable path.`,
         },
       ];
 
-      const maxTurns = 8;
+      const maxTurns = 20;
+      let turnsUsed = 0;
       for (let turn = 0; turn < maxTurns; turn++) {
+        turnsUsed = turn + 1;
         const nimResp = await fetch(NIM_CHAT_URL, {
           method: 'POST',
           headers: {
@@ -393,43 +933,8 @@ async function runApp() {
             args = {};
           }
 
-          let toolOutput = '';
           const fnName = call.function.name;
-
-          try {
-            if (fnName === 'list_files') {
-              const listed: Array<{ path: string; size: number; content: string }> = [];
-              collectFilesRecursive(tempWorkdir, tempWorkdir, listed);
-              toolOutput = JSON.stringify(listed.map((f) => ({ path: f.path, size: f.size })));
-            } else if (fnName === 'read_file') {
-              const target = resolveConfinedPath(tempWorkdir, String(args.path || ''));
-              toolOutput = fs.existsSync(target)
-                ? fs.readFileSync(target, 'utf8').slice(0, 20000)
-                : `ERROR: file not found (${String(args.path || '')})`;
-            } else if (fnName === 'write_file') {
-              const rel = String(args.path || '');
-              const target = resolveConfinedPath(tempWorkdir, rel);
-              fs.mkdirSync(path.dirname(target), { recursive: true });
-              const content = String(args.content || '');
-              fs.writeFileSync(target, content, 'utf8');
-              toolOutput = `Wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${rel}`;
-            } else if (fnName === 'run_python') {
-              const scriptRel = String(args.script_name || 'solve.py').replace(/[^a-zA-Z0-9._/-]/g, '_');
-              const target = resolveConfinedPath(tempWorkdir, scriptRel.endsWith('.py') ? scriptRel : `${scriptRel}.py`);
-              fs.mkdirSync(path.dirname(target), { recursive: true });
-              fs.writeFileSync(target, String(args.code || ''), 'utf8');
-              const { stdout, stderr } = await execFileAsync('python3', [target], {
-                cwd: tempWorkdir,
-                timeout: 15000,
-                shell: false,
-              });
-              toolOutput = `exit_code=0\n${stdout}${stderr}`.slice(0, 12000);
-            } else {
-              toolOutput = `Unknown tool: ${fnName}`;
-            }
-          } catch (toolErr) {
-            toolOutput = `Tool error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`;
-          }
+          const toolOutput = await executeSandboxTool(tempWorkdir, fnName, args);
 
           trace.push({
             step: trace.length + 1,
@@ -459,8 +964,26 @@ async function runApp() {
         payload: { type: 'done', final_message: finalMessage },
       });
 
-      const producedFiles: Array<{ path: string; size: number; content: string }> = [];
-      collectFilesRecursive(tempWorkdir, tempWorkdir, producedFiles);
+      const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
+      collectFilesRecursive(tempWorkdir, tempWorkdir, producedFiles, initialSnapshots);
+
+      const deliverablePaths = producedFiles.filter((f) => Boolean(f.isDeliverable)).map((f) => f.path);
+      const usable = deliverablePaths.length > 0;
+      const templateFinalMessage = await fetchSubmissionTemplateReference(taskId);
+
+      const classification = await classifyFailureWithModel({
+        apiKey,
+        modelName,
+        taskId,
+        usable,
+        deliverablePaths,
+        turnsUsed,
+        maxTurns,
+        finalMessage,
+        templateFinalMessage,
+        skippedWorkspaceFiles: streamedSkippedWorkspaceFiles,
+        trace,
+      });
 
       const harnessHash = crypto
         .createHash('sha256')
@@ -478,11 +1001,18 @@ async function runApp() {
           output_tokens: totalOutputTokens,
         },
         finalMessage,
+        suggestedFailureCategory: classification.failureCategory,
+        failureReason: classification.failureReason,
+        skippedFiles: streamedSkippedWorkspaceFiles,
+        templateReference: {
+          available: Boolean(templateFinalMessage),
+          finalMessage: templateFinalMessage || '',
+        },
         manifestPreview: {
           task_id: taskId,
           model_api: `openai-compatible/${modelName}`,
           harness_sha256_prefix: harnessHash,
-          usable: producedFiles.some((f) => f.path.startsWith('deliverables/')),
+          usable,
           generated_at: new Date().toISOString(),
         },
         files: producedFiles,
@@ -495,6 +1025,166 @@ async function runApp() {
       });
     } finally {
       fs.rmSync(tempWorkdir, { recursive: true, force: true });
+    }
+  });
+
+  // Confined Python/file sandbox endpoints for browser-direct llama.cpp 1-task testing
+  app.post('/api/sandbox/session', async (req: Request, res: Response) => {
+    cleanupExpiredSandboxes();
+    if (sandboxSessions.size >= 20) {
+      const oldestKey = sandboxSessions.keys().next().value;
+      if (oldestKey) {
+        const old = sandboxSessions.get(oldestKey);
+        if (old) fs.rmSync(old.workdir, { recursive: true, force: true });
+        sandboxSessions.delete(oldestKey);
+      }
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const rawTaskId =
+      typeof body.taskId === 'string' && body.taskId.trim()
+        ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_')
+        : 'beam-deflection-01';
+    const starterSpec =
+      typeof body.starterSpec === 'string' && body.starterSpec.trim().length > 0 ? body.starterSpec.trim() : '';
+    const streamFromHf = Boolean(body.streamFromHf);
+
+    const seed = SAMPLE_TASKS[rawTaskId];
+    const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ple-sandbox-'));
+    const seededList: string[] = [];
+    let streamedInstruction = '';
+    let streamedSkippedWorkspaceFiles: Array<{ path: string; reason: string }> = [];
+
+    try {
+      if (streamFromHf) {
+        const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+        if (!hfToken) {
+          fs.rmSync(workdir, { recursive: true, force: true });
+          res.status(400).json({
+            error: 'HF_TOKEN is not set in server environment. Add HF_TOKEN in Settings -> Secrets and retry.',
+          });
+          return;
+        }
+        const streamed = await streamSingleHfTask(rawTaskId, hfToken);
+        streamedInstruction = streamed.instruction;
+        streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
+          (s) => s.reason !== 'excluded-grader-or-docker'
+        );
+        for (const wf of streamed.workspaceFiles) {
+          const dest = resolveConfinedPath(workdir, wf.relPath);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, wf.buffer);
+          seededList.push(wf.relPath);
+        }
+        if (starterSpec) {
+          const dest = resolveConfinedPath(workdir, 'extra_spec.txt');
+          fs.writeFileSync(dest, starterSpec, 'utf8');
+          seededList.push('extra_spec.txt');
+        }
+      } else {
+        const seedFiles: Record<string, string> = seed
+          ? { ...seed.files }
+          : {
+              'task_input.txt':
+                starterSpec ||
+                `Task ID: ${rawTaskId}\nNote: Official HuggingFace dev dataset files are gated. Enable HF Streaming or provide input specs in Starter Spec.\n`,
+            };
+
+        if (seed && starterSpec) {
+          seedFiles['extra_spec.txt'] = starterSpec;
+        }
+
+        for (const [relPath, fileContent] of Object.entries(seedFiles)) {
+          const dest = resolveConfinedPath(workdir, relPath);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          fs.writeFileSync(dest, fileContent, 'utf8');
+          seededList.push(relPath);
+        }
+      }
+
+      const sessionId = crypto.randomUUID();
+      sandboxSessions.set(sessionId, {
+        id: sessionId,
+        taskId: rawTaskId,
+        workdir,
+        initialSnapshots: snapshotDirectory(workdir),
+        createdAt: Date.now(),
+      });
+
+      res.json({
+        ok: true,
+        sessionId,
+        taskId: rawTaskId,
+        instruction: streamedInstruction,
+        seedFiles: seededList,
+        skippedFiles: streamedSkippedWorkspaceFiles,
+        toolDefinitions: TOOL_DEFINITIONS,
+      });
+    } catch (err) {
+      fs.rmSync(workdir, { recursive: true, force: true });
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Failed initializing sandbox session.',
+      });
+    }
+  });
+
+  app.post('/api/sandbox/exec-tool', async (req: Request, res: Response) => {
+    cleanupExpiredSandboxes();
+    const body = req.body as Record<string, unknown>;
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+    const session = sandboxSessions.get(sessionId);
+    if (!session) {
+      res.status(404).json({ error: 'Sandbox session not found or expired.' });
+      return;
+    }
+
+    const fnName = typeof body.name === 'string' ? body.name : '';
+    const args =
+      body.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments)
+        ? (body.arguments as Record<string, unknown>)
+        : {};
+
+    const output = await executeSandboxTool(session.workdir, fnName, args);
+    res.json({ ok: true, output });
+  });
+
+  app.post('/api/sandbox/finish', (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
+    const session = sandboxSessions.get(sessionId);
+    if (!session) {
+      res.status(404).json({ error: 'Sandbox session not found or already closed.' });
+      return;
+    }
+
+    const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gemma4-26b-a4b';
+    const systemPrompt = typeof body.systemPrompt === 'string' ? body.systemPrompt : '';
+
+    try {
+      const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
+      collectFilesRecursive(session.workdir, session.workdir, producedFiles, session.initialSnapshots);
+
+      const harnessHash = crypto
+        .createHash('sha256')
+        .update(`${modelName}:${systemPrompt}:${session.taskId}`)
+        .digest('hex')
+        .slice(0, 16);
+
+      res.json({
+        ok: true,
+        taskId: session.taskId,
+        manifestPreview: {
+          task_id: session.taskId,
+          model_api: `openai-compatible/${modelName}`,
+          harness_sha256_prefix: harnessHash,
+          usable: producedFiles.some((f) => Boolean(f.isDeliverable)),
+          generated_at: new Date().toISOString(),
+        },
+        files: producedFiles,
+      });
+    } finally {
+      fs.rmSync(session.workdir, { recursive: true, force: true });
+      sandboxSessions.delete(sessionId);
     }
   });
 
