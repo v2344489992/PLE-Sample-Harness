@@ -51,11 +51,14 @@ function loadSavedTasks(): DevTaskRecord[] {
     if (!raw) return OFFLINE_29_DEV_TASKS;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) return OFFLINE_29_DEV_TASKS;
-    return (parsed as DevTaskRecord[]).map((t) =>
-      t.source === 'nim-live' && t.status === 'usable' && t.score === 1
-        ? { ...t, score: null }
-        : t
-    );
+    const REMOVED_PRECODED_IDS = new Set(['beam-deflection-01', 'thermal-fin-02', 'circuit-rc-03']);
+    return (parsed as DevTaskRecord[])
+      .filter((t) => !REMOVED_PRECODED_IDS.has(t.id))
+      .map((t) =>
+        t.source === 'nim-live' && t.status === 'usable' && t.score === 1
+          ? { ...t, score: null }
+          : t
+      );
   } catch {
     return OFFLINE_29_DEV_TASKS;
   }

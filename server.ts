@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -90,7 +91,7 @@ async function classifyFailureWithModel(params: {
       ) {
         return {
           failureCategory: 'Solver Setup',
-          failureReason: 'Missing deliverable after Python package/file setup errors or skipped >5MB workspace files.',
+          failureReason: 'Missing deliverable after Python package/file setup errors or skipped >100MB workspace files.',
         };
       }
       if (turnsUsed >= maxTurns) {
@@ -165,62 +166,7 @@ async function classifyFailureWithModel(params: {
   }
 }
 
-interface NimTaskSeed {
-  id: string;
-  title: string;
-  instruction: string;
-  files: Record<string, string>;
-}
 
-const SAMPLE_TASKS: Record<string, NimTaskSeed> = {
-  'beam-deflection-01': {
-    id: 'beam-deflection-01',
-    title: 'Cantilever Beam Stress & Deflection',
-    instruction:
-      'Inspect /app/beam_spec.json, compute tip deflection (mm) and maximum bending stress (MPa) in Python using Euler-Bernoulli beam theory, and write deliverables/beam_report.json with keys max_bending_stress_mpa, tip_deflection_mm, and safety_factor.',
-    files: {
-      'beam_spec.json': JSON.stringify(
-        {
-          length_m: 1.8,
-          tip_load_n: 4200,
-          youngs_modulus_gpa: 210,
-          yield_strength_mpa: 355,
-          cross_section_rectangular_mm: { width: 45, height: 80 },
-        },
-        null,
-        2
-      ),
-    },
-  },
-  'thermal-fin-02': {
-    id: 'thermal-fin-02',
-    title: 'Pin Fin Steady-State Heat Transfer',
-    instruction:
-      'Inspect /app/fin_params.csv, calculate fin efficiency and total heat dissipation rate (W) for an insulated-tip cylindrical aluminum pin fin using Python, and write deliverables/thermal_summary.json.',
-    files: {
-      'fin_params.csv':
-        'parameter,value,unit\ndiameter_mm,10,mm\nlength_mm,120,mm\nk_w_mk,205,W/(m*K)\nh_w_m2k,42,W/(m^2*K)\nt_base_c,95,C\nt_amb_c,25,C\n',
-    },
-  },
-  'circuit-rc-03': {
-    id: 'circuit-rc-03',
-    title: 'RC Step Response & Settling Time',
-    instruction:
-      'Inspect /app/circuit_net.json, compute time constant tau (ms), 99% settling time (ms), and capacitor voltage at t = 15 ms in Python, and write deliverables/transient_output.json.',
-    files: {
-      'circuit_net.json': JSON.stringify(
-        {
-          v_source_v: 12.0,
-          r_ohm: 4700,
-          c_uf: 2.2,
-          eval_time_ms: 15,
-        },
-        null,
-        2
-      ),
-    },
-  },
-};
 
 const TOOL_DEFINITIONS = [
   {
@@ -313,25 +259,37 @@ async function streamSingleHfTask(
     throw new Error(`Invalid task ID format: ${taskId}`);
   }
 
-  const treeUrl = `https://huggingface.co/api/datasets/${HF_DATASET_REPO}/tree/main/tasks/${encodeURIComponent(
+  const entries: HfTreeEntry[] = [];
+  let nextTreeUrl: string | null = `https://huggingface.co/api/datasets/${HF_DATASET_REPO}/tree/main/tasks/${encodeURIComponent(
     taskId
   )}?recursive=true`;
-  const treeResp = await fetch(treeUrl, {
-    headers: {
-      Authorization: `Bearer ${hfToken}`,
-      'User-Agent': 'ple-submission-workbench',
-    },
-    signal: AbortSignal.timeout(15000),
-  });
 
-  if (!treeResp.ok) {
-    const errText = await treeResp.text().catch(() => '');
-    throw new Error(
-      `Hugging Face tree request failed (HTTP ${treeResp.status}). Verify HF_TOKEN has read access and you accepted terms on ${HF_DATASET_REPO}. ${errText.slice(0, 200)}`
-    );
+  for (let page = 0; page < 30 && nextTreeUrl; page++) {
+    const treeResp: globalThis.Response = await fetch(nextTreeUrl, {
+      headers: {
+        Authorization: `Bearer ${hfToken}`,
+        'User-Agent': 'ple-submission-workbench',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+
+    if (!treeResp.ok) {
+      const errText = await treeResp.text().catch(() => '');
+      throw new Error(
+        `Hugging Face tree request failed (HTTP ${treeResp.status}). Verify HF_TOKEN has read access and you accepted terms on ${HF_DATASET_REPO}. ${errText.slice(0, 200)}`
+      );
+    }
+
+    const pageEntries = (await treeResp.json()) as HfTreeEntry[];
+    if (Array.isArray(pageEntries)) {
+      entries.push(...pageEntries);
+    }
+
+    const linkHeader: string = treeResp.headers.get('link') || '';
+    const nextMatch: RegExpMatchArray | null = linkHeader.match(/<([^>]+)>;\s*rel="next"/i);
+    nextTreeUrl = nextMatch ? nextMatch[1] : null;
   }
 
-  const entries = (await treeResp.json()) as HfTreeEntry[];
   const prefix = `tasks/${taskId}/`;
 
   let instruction = '';
@@ -389,9 +347,17 @@ async function streamSingleHfTask(
     const relFromTask = entry.path.slice(prefix.length);
     const size = Number(entry.size || 0);
 
-    // Exclude verifier/reference folders so test harnesses never leak solutions
+    // Exclude verifier/reference folders and Docker MCP server source boilerplate
     if (relFromTask.startsWith('tests/') || relFromTask.startsWith('solution/') || relFromTask === 'environment/Dockerfile') {
       skippedFiles.push({ path: relFromTask, reason: 'excluded-grader-or-docker' });
+      continue;
+    }
+    if (
+      relFromTask.startsWith('environment/tools/mcp_servers/') ||
+      relFromTask.startsWith('environment/tools/helpers/') ||
+      relFromTask.startsWith('environment/tools/runner/')
+    ) {
+      skippedFiles.push({ path: relFromTask, reason: 'excluded-docker-mcp-runtime' });
       continue;
     }
 
@@ -424,8 +390,8 @@ async function streamSingleHfTask(
   }
 
   const [instrBuf, tomlBuf] = await Promise.all([
-    instructionPath ? fetchHfFileBuffer(instructionPath) : Promise.resolve(null),
-    tomlPath ? fetchHfFileBuffer(tomlPath) : Promise.resolve(null),
+    fetchHfFileBuffer(instructionPath || `tasks/${taskId}/instruction.md`).catch(() => null),
+    tomlPath ? fetchHfFileBuffer(tomlPath).catch(() => null) : Promise.resolve(null),
   ]);
   if (instrBuf) instruction = instrBuf.toString('utf8').trim();
   if (tomlBuf) taskToml = tomlBuf.toString('utf8').trim();
@@ -606,6 +572,7 @@ function cleanupExpiredSandboxes() {
 
 async function runApp() {
   const app = express();
+  const httpServer = http.createServer(app);
   app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/ple/template-reference/:taskId', async (req: Request, res: Response) => {
@@ -724,11 +691,7 @@ async function runApp() {
     res.json({
       configured: key.length > 0,
       endpoint: NIM_CHAT_URL,
-      tasks: Object.values(SAMPLE_TASKS).map((t) => ({
-        id: t.id,
-        title: t.title,
-        instruction: t.instruction,
-      })),
+      datasetRepo: HF_DATASET_REPO,
     });
   });
 
@@ -742,25 +705,29 @@ async function runApp() {
       return;
     }
 
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    if (!hfToken) {
+      res.status(400).json({
+        error: 'HF_TOKEN is not configured in server environment. Add HF_TOKEN in Settings -> Secrets to stream dataset tasks.',
+      });
+      return;
+    }
+
     const body = req.body as Record<string, unknown>;
     const rawModel = typeof body.modelId === 'string' ? body.modelId.trim() : '';
     const modelName = rawModel.replace(/^(openai-compatible|google-cloud)\//, '') || 'nvidia/nemotron-3-ultra-550b-a55b';
-    const requestedTaskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : 'beam-deflection-01';
-    const seed = SAMPLE_TASKS[requestedTaskId];
-    const taskId = requestedTaskId;
-    const customInstruction =
-      typeof body.customInstruction === 'string' && body.customInstruction.trim().length > 0
-        ? body.customInstruction.trim()
-        : seed?.instruction || `Solve engineering task ${taskId} and write deliverables/result.json.`;
+    const taskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : '';
+    if (!taskId) {
+      res.status(400).json({ error: 'taskId is required to stream a task from the Hugging Face dataset.' });
+      return;
+    }
+
     const starterSpec = typeof body.starterSpec === 'string' && body.starterSpec.trim().length > 0 ? body.starterSpec.trim() : '';
     const systemPrompt =
       typeof body.systemPrompt === 'string' && body.systemPrompt.trim().length > 0
         ? body.systemPrompt.trim()
         : 'You are a physical engineering agent. Inspect workdir, run Python calculations, write exact deliverable files, and summarize deliverables concisely.';
     const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 4096, 256), 8192);
-
-    const streamFromHf = Boolean(body.streamFromHf);
-    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
 
     const tempWorkdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ple-nim-test-'));
     const trace: Array<{
@@ -777,55 +744,33 @@ async function runApp() {
     const startedAt = Date.now();
 
     try {
-      let effectiveInstruction = customInstruction;
-      let streamedSummaryNote = '';
-      let streamedSkippedWorkspaceFiles: Array<{ path: string; reason: string }> = [];
-
-      if (streamFromHf) {
-        if (!hfToken) {
-          res.status(400).json({
-            error: 'HF_TOKEN is not set in server environment. Add HF_TOKEN in Settings -> Secrets and retry.',
-          });
-          return;
-        }
-        const streamed = await streamSingleHfTask(taskId, hfToken);
-        streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
-          (s) => s.reason !== 'excluded-grader-or-docker'
-        );
-        const rawCustom = typeof body.customInstruction === 'string' ? body.customInstruction.trim() : '';
-        const isPlaceholderInstr = !rawCustom || /^Solve dev task\s+/i.test(rawCustom);
-        if (streamed.instruction && isPlaceholderInstr) {
-          effectiveInstruction = streamed.instruction;
-        }
-        for (const wf of streamed.workspaceFiles) {
-          const dest = resolveConfinedPath(tempWorkdir, wf.relPath);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, wf.buffer);
-        }
-        if (starterSpec) {
-          const dest = resolveConfinedPath(tempWorkdir, 'extra_spec.txt');
-          fs.writeFileSync(dest, starterSpec, 'utf8');
-        }
-        streamedSummaryNote = ` (streamed ${streamed.workspaceFiles.length} workspace file(s) from ${HF_DATASET_REPO})`;
-      } else {
-        const seedFiles: Record<string, string> = seed
-          ? { ...seed.files }
-          : {
-              'task_input.txt':
-                starterSpec ||
-                `Task ID: ${taskId}\nNote: Official HuggingFace dev dataset files are gated. Enable HF Streaming or provide input specs in Starter Spec.\n`,
-            };
-
-        if (seed && starterSpec) {
-          seedFiles['extra_spec.txt'] = starterSpec;
-        }
-
-        for (const [relPath, fileContent] of Object.entries(seedFiles)) {
-          const dest = resolveConfinedPath(tempWorkdir, relPath);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, fileContent, 'utf8');
-        }
+      const streamed = await streamSingleHfTask(taskId, hfToken);
+      const streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
+        (s) => s.reason !== 'excluded-grader-or-docker' && s.reason !== 'excluded-docker-mcp-runtime'
+      );
+      const rawCustom = typeof body.customInstruction === 'string' ? body.customInstruction.trim() : '';
+      const isPlaceholderInstr = !rawCustom || /^Solve dev task\s+/i.test(rawCustom);
+      const effectiveInstruction =
+        (streamed.instruction && isPlaceholderInstr ? streamed.instruction : rawCustom) ||
+        streamed.instruction;
+      if (!effectiveInstruction) {
+        res.status(422).json({
+          error: `Dataset task "${taskId}" has no instruction.md in ${HF_DATASET_REPO}.`,
+          trace,
+        });
+        return;
       }
+
+      for (const wf of streamed.workspaceFiles) {
+        const dest = resolveConfinedPath(tempWorkdir, wf.relPath);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, wf.buffer);
+      }
+      if (starterSpec) {
+        const dest = resolveConfinedPath(tempWorkdir, 'extra_spec.txt');
+        fs.writeFileSync(dest, starterSpec, 'utf8');
+      }
+      const streamedSummaryNote = ` (streamed ${streamed.workspaceFiles.length} workspace file(s) from ${HF_DATASET_REPO})`;
 
       const initialSnapshots = snapshotDirectory(tempWorkdir);
 
@@ -921,7 +866,7 @@ async function runApp() {
         const toolCalls = msg.tool_calls || [];
 
         if (toolCalls.length === 0) {
-          finalMessage = (msg.content || '').trim() || 'Task completed.';
+          finalMessage = (msg.content || '').trim();
           break;
         }
 
@@ -952,8 +897,99 @@ async function runApp() {
         }
       }
 
+      const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
+      collectFilesRecursive(tempWorkdir, tempWorkdir, producedFiles, initialSnapshots);
+      producedFiles.sort((a, b) => Number(Boolean(b.isDeliverable)) - Number(Boolean(a.isDeliverable)));
+
+      const deliverablePaths = producedFiles.filter((f) => Boolean(f.isDeliverable)).map((f) => f.path);
+
       if (!finalMessage) {
-        finalMessage = `Completed ${maxTurns} agent turns for ${taskId}. Inspect generated deliverables in artifacts/${taskId}/files.`;
+        try {
+          const recentSteps = trace
+            .slice(-16)
+            .map((t) => {
+              const p = t.payload as Record<string, unknown> | undefined;
+              const out = typeof p?.output === 'string' ? p.output.slice(0, 300) : '';
+              return `#${t.step} [${t.type}] ${t.summary}${out ? ` => ${out}` : ''}`;
+            })
+            .join('\n');
+          const wrapResp = await fetch(NIM_CHAT_URL, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model: modelName,
+              messages: [
+                {
+                  role: 'system',
+                  content:
+                    'Write a concise plain-Markdown final_message.md summarizing an engineering agent run. State what was inspected, which deliverables were written (or explicitly state that 0 deliverables were written), and the exact technical/environment blockers.',
+                },
+                {
+                  role: 'user',
+                  content: JSON.stringify({
+                    taskId,
+                    turnsUsed,
+                    maxTurns,
+                    deliverablePaths,
+                    instructionExcerpt: effectiveInstruction.slice(0, 1200),
+                    recentTrace: recentSteps,
+                  }),
+                },
+              ],
+              max_tokens: 1024,
+              temperature: 0.2,
+            }),
+            signal: AbortSignal.timeout(45000),
+          });
+          if (wrapResp.ok) {
+            const wrapData = (await wrapResp.json()) as {
+              choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            };
+            const wIn = Number(wrapData.usage?.prompt_tokens || 0);
+            const wOut = Number(wrapData.usage?.completion_tokens || 0);
+            totalInputTokens += wIn;
+            totalOutputTokens += wOut;
+            if (wIn || wOut) {
+              trace.push({
+                step: trace.length + 1,
+                direction: 'harness->orchestrator',
+                type: 'usage',
+                summary: `Final wrap-up usage (${wIn} in / ${wOut} out)`,
+                payload: { type: 'usage', model: modelName, input_tokens: wIn, output_tokens: wOut },
+              });
+            }
+            finalMessage = (
+              wrapData.choices?.[0]?.message?.content ||
+              wrapData.choices?.[0]?.message?.reasoning_content ||
+              ''
+            ).trim();
+          } else {
+            const wrapErr = await wrapResp.text().catch(() => '');
+            trace.push({
+              step: trace.length + 1,
+              direction: 'harness->orchestrator',
+              type: 'warn',
+              summary: `Final wrap-up HTTP ${wrapResp.status}: ${wrapErr.slice(0, 120)}`,
+              payload: { status: wrapResp.status },
+            });
+          }
+        } catch (wrapEx) {
+          trace.push({
+            step: trace.length + 1,
+            direction: 'harness->orchestrator',
+            type: 'warn',
+            summary: `Final wrap-up skipped: ${wrapEx instanceof Error ? wrapEx.message : String(wrapEx)}`,
+            payload: {},
+          });
+        }
+      }
+
+      if (!finalMessage) {
+        finalMessage = `Agent stopped after ${turnsUsed} turns for ${taskId} without emitting a text summary.`;
       }
 
       trace.push({
@@ -964,10 +1000,6 @@ async function runApp() {
         payload: { type: 'done', final_message: finalMessage },
       });
 
-      const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
-      collectFilesRecursive(tempWorkdir, tempWorkdir, producedFiles, initialSnapshots);
-
-      const deliverablePaths = producedFiles.filter((f) => Boolean(f.isDeliverable)).map((f) => f.path);
       const usable = deliverablePaths.length > 0;
       const templateFinalMessage = await fetchSubmissionTemplateReference(taskId);
 
@@ -1044,62 +1076,42 @@ async function runApp() {
     const rawTaskId =
       typeof body.taskId === 'string' && body.taskId.trim()
         ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_')
-        : 'beam-deflection-01';
+        : '';
+    if (!rawTaskId) {
+      res.status(400).json({ error: 'taskId is required to stream a task from the Hugging Face dataset.' });
+      return;
+    }
+
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    if (!hfToken) {
+      res.status(400).json({
+        error: 'HF_TOKEN is not set in server environment. Add HF_TOKEN in Settings -> Secrets and retry.',
+      });
+      return;
+    }
+
     const starterSpec =
       typeof body.starterSpec === 'string' && body.starterSpec.trim().length > 0 ? body.starterSpec.trim() : '';
-    const streamFromHf = Boolean(body.streamFromHf);
 
-    const seed = SAMPLE_TASKS[rawTaskId];
     const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ple-sandbox-'));
     const seededList: string[] = [];
-    let streamedInstruction = '';
-    let streamedSkippedWorkspaceFiles: Array<{ path: string; reason: string }> = [];
 
     try {
-      if (streamFromHf) {
-        const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
-        if (!hfToken) {
-          fs.rmSync(workdir, { recursive: true, force: true });
-          res.status(400).json({
-            error: 'HF_TOKEN is not set in server environment. Add HF_TOKEN in Settings -> Secrets and retry.',
-          });
-          return;
-        }
-        const streamed = await streamSingleHfTask(rawTaskId, hfToken);
-        streamedInstruction = streamed.instruction;
-        streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
-          (s) => s.reason !== 'excluded-grader-or-docker'
-        );
-        for (const wf of streamed.workspaceFiles) {
-          const dest = resolveConfinedPath(workdir, wf.relPath);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, wf.buffer);
-          seededList.push(wf.relPath);
-        }
-        if (starterSpec) {
-          const dest = resolveConfinedPath(workdir, 'extra_spec.txt');
-          fs.writeFileSync(dest, starterSpec, 'utf8');
-          seededList.push('extra_spec.txt');
-        }
-      } else {
-        const seedFiles: Record<string, string> = seed
-          ? { ...seed.files }
-          : {
-              'task_input.txt':
-                starterSpec ||
-                `Task ID: ${rawTaskId}\nNote: Official HuggingFace dev dataset files are gated. Enable HF Streaming or provide input specs in Starter Spec.\n`,
-            };
-
-        if (seed && starterSpec) {
-          seedFiles['extra_spec.txt'] = starterSpec;
-        }
-
-        for (const [relPath, fileContent] of Object.entries(seedFiles)) {
-          const dest = resolveConfinedPath(workdir, relPath);
-          fs.mkdirSync(path.dirname(dest), { recursive: true });
-          fs.writeFileSync(dest, fileContent, 'utf8');
-          seededList.push(relPath);
-        }
+      const streamed = await streamSingleHfTask(rawTaskId, hfToken);
+      const streamedInstruction = streamed.instruction;
+      const streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
+        (s) => s.reason !== 'excluded-grader-or-docker' && s.reason !== 'excluded-docker-mcp-runtime'
+      );
+      for (const wf of streamed.workspaceFiles) {
+        const dest = resolveConfinedPath(workdir, wf.relPath);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, wf.buffer);
+        seededList.push(wf.relPath);
+      }
+      if (starterSpec) {
+        const dest = resolveConfinedPath(workdir, 'extra_spec.txt');
+        fs.writeFileSync(dest, starterSpec, 'utf8');
+        seededList.push('extra_spec.txt');
       }
 
       const sessionId = crypto.randomUUID();
@@ -1191,7 +1203,7 @@ async function runApp() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, ws: { server: httpServer } },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1203,7 +1215,7 @@ async function runApp() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`PLE Workbench server listening on http://0.0.0.0:${PORT}`);
   });
 }

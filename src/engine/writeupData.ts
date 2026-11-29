@@ -128,7 +128,7 @@ export const DEFAULT_STAGE1_WRITEUP_STATE: Stage1WriteupState = {
     {
       id: 'tr-1',
       phase: '01. Input & Unit Audit',
-      agentAction: 'Listed workdir and read beam_spec.json fields directly.',
+      agentAction: 'Listed workdir and parsed diaphragm geometry and seismic load parameters.',
       licensedEngineerWorkflow: 'Verifies load case, boundary conditions, material standard, and every unit suffix.',
       outcome: 'held-up',
       domainSkill: 'Input specification parsing',
@@ -136,15 +136,15 @@ export const DEFAULT_STAGE1_WRITEUP_STATE: Stage1WriteupState = {
     {
       id: 'tr-2',
       phase: '02. Code & Drawing Verification',
-      agentAction: 'Applied textbook Euler-Bernoulli equation without checking lateral-torsional buckling note.',
-      licensedEngineerWorkflow: 'Checks governing design code clause and drawing callout footnotes for slenderness limits.',
+      agentAction: 'Applied textbook diaphragm shear formula without checking aspect-ratio footnote.',
+      licensedEngineerWorkflow: 'Checks governing design code clause and drawing callout footnotes for reduction limits.',
       outcome: 'shortcut',
       domainSkill: 'Code clause & drawing callout lookup',
     },
     {
       id: 'tr-3',
       phase: '03. Solver & Deliverable Output',
-      agentAction: 'Executed Python solver, rounded metrics, and verified JSON schema via read_file.',
+      agentAction: 'Executed Python solver, verified units, and inspected generated output package via read_file.',
       licensedEngineerWorkflow: 'Runs independent hand-check / sanity bound and formats stamped calculation package.',
       outcome: 'held-up',
       domainSkill: 'Numerical solver & sanity check',
@@ -169,7 +169,7 @@ Long-horizon physical engineering agents fail differently than pure software cod
 
 ## 2. Engineering Reasoning (Agent vs. Licensed Engineer)
 
-On **ple-dev-01-cantilever-beam**, our agent correctly inspected \`beam_spec.json\`, computed \`I = b*h^3/12\`, and verified \`deliverables/beam_report.json\`. Where an engineer differs is checking governing code clauses (e.g., lateral-torsional buckling or weld joint efficiency tables) before trusting a closed-form equation.
+On **lv-cable-sizing**, our agent parsed the load schedules, computed ampacity and voltage drop in Python, and wrote \`output/submission.zip\`. Where an engineer differs is checking governing code clauses (e.g., NEC derating tables or UFC ambient correction footnotes) before trusting a closed-form equation.
 
 ## 3. Cross-Model Generalizability
 

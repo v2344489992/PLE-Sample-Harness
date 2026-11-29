@@ -177,7 +177,7 @@ export function Stage1WriteupView({
         ...state.failures,
         {
           id: `fail-${Date.now()}`,
-          taskId: tasks[0]?.id || 'ple-dev-01-cantilever-beam',
+          taskId: tasks[0]?.id || 'backfeed-energization-reply',
           category: 'Drawing Callout',
           summary: 'Describe observed failure...',
           rootCause: 'Root cause...',

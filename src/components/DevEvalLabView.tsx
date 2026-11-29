@@ -37,7 +37,7 @@ export function DevEvalLabView({
 }: DevEvalLabViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | DevTaskRecord['status']>('all');
-  const [focusTaskId, setFocusTaskId] = useState<string>(tasks[0]?.id || 'beam-deflection-01');
+  const [focusTaskId, setFocusTaskId] = useState<string>(tasks[0]?.id || 'backfeed-energization-reply');
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [copiedFocusCmd, setCopiedFocusCmd] = useState(false);

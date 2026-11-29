@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, Copy, Download, FileText, Play, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { LLAMA_MODEL_SPECS, PROVIDER_PRESETS } from '../engine/presets';
 import { OFFLINE_29_DEV_TASKS } from '../engine/writeupData';
 import { FailureCategory, SubmissionConfig } from '../types/ple';
@@ -31,16 +31,10 @@ interface ArtifactTestViewProps {
   ) => void;
 }
 
-interface NimTaskSummary {
-  id: string;
-  title: string;
-  instruction: string;
-}
-
 interface NimStatusResponse {
   configured: boolean;
   endpoint: string;
-  tasks: NimTaskSummary[];
+  datasetRepo?: string;
 }
 
 interface NimTestResult {
@@ -110,7 +104,9 @@ export function ArtifactTestView({
   const [testBackend, setTestBackend] = useState<TestBackendMode>(() =>
     config.providerRoute === 'local-llamacpp' ? 'llamacpp' : 'nim'
   );
-  const [selectedTaskId, setSelectedTaskId] = useState<string>(focusedTaskId || 'beam-deflection-01');
+  const [selectedTaskId, setSelectedTaskId] = useState<string>(
+    focusedTaskId || OFFLINE_29_DEV_TASKS[0]?.id || 'backfeed-energization-reply'
+  );
   const [customInstruction, setCustomInstruction] = useState<string>('');
   const [starterSpec, setStarterSpec] = useState<string>('');
   const [selectedModel, setSelectedModel] = useState<string>(() => {
@@ -130,9 +126,6 @@ export function ArtifactTestView({
   });
 
   const [hfConfigured, setHfConfigured] = useState<boolean>(false);
-  const [streamFromHf, setStreamFromHf] = useState<boolean>(() =>
-    Boolean(focusedTaskId && OFFLINE_29_DEV_TASKS.some((t) => t.id === focusedTaskId))
-  );
   const [streamingPreview, setStreamingPreview] = useState<boolean>(false);
   const [streamedPreviewFiles, setStreamedPreviewFiles] = useState<Array<{ path: string; size: number }>>([]);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -145,48 +138,45 @@ export function ArtifactTestView({
   const [copiedFile, setCopiedFile] = useState<boolean>(false);
   const [savedToTracker, setSavedToTracker] = useState<boolean>(false);
 
+  const previewSeqRef = useRef<number>(0);
+
   const fetchHfTaskPreview = useCallback(async (id: string) => {
+    const seq = ++previewSeqRef.current;
     setStreamingPreview(true);
     setStreamError(null);
     try {
       const resp = await fetch(`/api/hf/task/${encodeURIComponent(id)}`);
       const data = await resp.json();
+      if (seq !== previewSeqRef.current) return;
       if (!resp.ok) {
         setStreamError(data.error || `Failed streaming ${id} from Hugging Face.`);
         return;
       }
       if (data.instruction) {
         setCustomInstruction(data.instruction);
+      } else {
+        setStreamError(`No instruction.md found in dataset for "${id}".`);
       }
       setStreamedPreviewFiles(Array.isArray(data.files) ? data.files : []);
-      setStreamFromHf(true);
     } catch (err) {
+      if (seq !== previewSeqRef.current) return;
       setStreamError(err instanceof Error ? err.message : 'Network error streaming Hugging Face task.');
     } finally {
-      setStreamingPreview(false);
+      if (seq === previewSeqRef.current) {
+        setStreamingPreview(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!focusedTaskId) return;
-    setSelectedTaskId(focusedTaskId);
-    const matched = status?.tasks.find((t) => t.id === focusedTaskId);
-    if (matched) {
-      setCustomInstruction(matched.instruction);
-      setStreamFromHf(false);
-    } else {
-      setStreamFromHf(true);
-      if (hfConfigured) {
-        fetchHfTaskPreview(focusedTaskId);
-      } else {
-        setCustomInstruction((prev) =>
-          prev && !prev.startsWith('Solve dev task ')
-            ? prev
-            : `Solve dev task ${focusedTaskId}: inspect input files in workdir, run Python calculations, verify units, and write deliverables/result.json.`
-        );
-      }
+    const targetId = focusedTaskId || selectedTaskId;
+    if (focusedTaskId && focusedTaskId !== selectedTaskId) {
+      setSelectedTaskId(focusedTaskId);
     }
-  }, [focusedTaskId, status, hfConfigured, fetchHfTaskPreview]);
+    if (hfConfigured && targetId) {
+      fetchHfTaskPreview(targetId);
+    }
+  }, [focusedTaskId, hfConfigured, fetchHfTaskPreview]);
 
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
@@ -201,9 +191,6 @@ export function ArtifactTestView({
       if (hfResp.ok) {
         const hfData = (await hfResp.json()) as { configured?: boolean };
         setHfConfigured(Boolean(hfData.configured));
-      }
-      if (data.tasks.length > 0) {
-        setCustomInstruction((prev) => prev || data.tasks[0].instruction);
       }
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Unable to reach test backend.');
@@ -220,19 +207,9 @@ export function ArtifactTestView({
     setSelectedTaskId(id);
     setStreamedPreviewFiles([]);
     setStreamError(null);
-    const matched = status?.tasks.find((t) => t.id === id);
-    if (matched) {
-      setCustomInstruction(matched.instruction);
-      setStreamFromHf(false);
-    } else {
-      setStreamFromHf(true);
-      if (hfConfigured) {
-        fetchHfTaskPreview(id);
-      } else {
-        setCustomInstruction(
-          `Solve dev task ${id}: inspect input files in workdir, run Python calculations, verify units, and write deliverables.`
-        );
-      }
+    setCustomInstruction('');
+    if (hfConfigured) {
+      fetchHfTaskPreview(id);
     }
   };
 
@@ -250,7 +227,6 @@ export function ArtifactTestView({
           modelId: selectedModel,
           customInstruction,
           starterSpec,
-          streamFromHf,
           systemPrompt: config.systemPrompt,
           harnessNote: config.harnessNote,
           maxTokens: Math.min(config.maxTokens, 8192),
@@ -320,7 +296,6 @@ export function ArtifactTestView({
         body: JSON.stringify({
           taskId: selectedTaskId,
           starterSpec,
-          streamFromHf,
         }),
       });
       const sessionData = await sessionResp.json();
@@ -333,8 +308,10 @@ export function ArtifactTestView({
       const effectiveInstruction =
         (!isPlaceholder && customInstruction.trim()) ||
         (typeof sessionData.instruction === 'string' && sessionData.instruction.trim()) ||
-        customInstruction.trim() ||
-        `Solve engineering task ${selectedTaskId} and write deliverables/result.json.`;
+        customInstruction.trim();
+      if (!effectiveInstruction) {
+        throw new Error(`No dataset instruction.md loaded for task "${selectedTaskId}".`);
+      }
 
       trace.push({
         step: 1,
@@ -419,7 +396,7 @@ export function ArtifactTestView({
 
         const toolCalls = msg.tool_calls || [];
         if (toolCalls.length === 0) {
-          finalMessage = (msg.content || '').trim() || 'Task completed.';
+          finalMessage = (msg.content || '').trim();
           break;
         }
 
@@ -462,7 +439,43 @@ export function ArtifactTestView({
       }
 
       if (!finalMessage) {
-        finalMessage = `Completed ${maxTurns} agent turns with ${llamaModel}.`;
+        try {
+          messages.push({
+            role: 'user',
+            content:
+              'Tool budget reached or previous response was empty. Write your final_message.md response now in plain Markdown (no tool calls): summarize your engineering findings, exact deliverable path(s) created (if any), and any remaining blockers.',
+          });
+          const wrapResp = await fetch(`${cleanEndpoint}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer dummy-local-key',
+            },
+            body: JSON.stringify({
+              model: llamaModel,
+              messages,
+              max_tokens: Math.min(config.maxTokens, 8192),
+              temperature: 0.2,
+            }),
+          });
+          if (wrapResp.ok) {
+            const wrapData = (await wrapResp.json()) as {
+              choices?: Array<{ message?: { content?: string | null } }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            };
+            const wIn = Number(wrapData.usage?.prompt_tokens || 0);
+            const wOut = Number(wrapData.usage?.completion_tokens || 0);
+            totalIn += wIn;
+            totalOut += wOut;
+            finalMessage = (wrapData.choices?.[0]?.message?.content || '').trim();
+          }
+        } catch {
+          // fall through to deterministic fallback below
+        }
+      }
+
+      if (!finalMessage) {
+        finalMessage = `Agent stopped after ${turnsUsed} turns with ${llamaModel} without emitting a text summary.`;
       }
 
       trace.push({
@@ -648,12 +661,27 @@ export function ArtifactTestView({
     setTimeout(() => setCopiedFile(false), 1500);
   };
 
-  const isSmokeTask = Boolean(status?.tasks.some((t) => t.id === selectedTaskId));
   const isOfficialDevTask = OFFLINE_29_DEV_TASKS.some((t) => t.id === selectedTaskId);
 
   return (
     <div className="space-y-6">
-      {/* Server Key Readiness Notice (only in NIM mode) */}
+      {/* Server Key Readiness Notice */}
+      {!loadingStatus && !hfConfigured && (
+        <div className="bg-[#111A2B] border border-amber-500/40 rounded-lg p-5 flex items-start gap-3">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <div className="text-xs leading-relaxed">
+            <div className="font-semibold text-amber-300">
+              HF_TOKEN is not set in server environment
+            </div>
+            <p className="text-slate-300 mt-1">
+              Add <span className="font-mono text-slate-100">HF_TOKEN</span> in AI Studio{' '}
+              <span className="font-medium text-slate-100">Settings → Secrets</span> with read access to{' '}
+              <span className="font-mono text-slate-100">google/physical-engineerings-last-exam</span> to stream dataset tasks.
+            </p>
+          </div>
+        </div>
+      )}
+
       {testBackend === 'nim' && status && !status.configured && (
         <div className="bg-[#111A2B] border border-amber-500/40 rounded-lg p-5 flex items-start gap-3">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -684,7 +712,8 @@ export function ArtifactTestView({
               Run 1 Task First ({testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Validates tool calling, Python solver execution, and deliverable output on a single isolated task (local smoke fixture or streamed from Hugging Face).
+              Validates tool calling, Python execution, and deliverable output by streaming a single dataset task from{' '}
+              <span className="font-mono text-slate-300">google/physical-engineerings-last-exam</span>.
             </p>
           </div>
 
@@ -729,67 +758,49 @@ export function ArtifactTestView({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           <div>
             <label htmlFor="nim-task" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Target Task ID (29 Public Dev Tasks or Smoke Fixtures)
+              Dataset Task ID (29 Official Public Dev Tasks · HF Streaming)
             </label>
             <div className="flex gap-2">
               <select
                 id="nim-task"
-                value={isSmokeTask || isOfficialDevTask ? selectedTaskId : '__custom__'}
+                value={isOfficialDevTask ? selectedTaskId : '__custom__'}
                 onChange={(e) => {
                   if (e.target.value !== '__custom__') handleTaskChange(e.target.value);
                 }}
                 className="flex-1 px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
               >
-                <optgroup label="Built-in Smoke Fixtures (No HF Token Required)">
-                  {(status?.tasks || []).map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.id} — {t.title}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="29 Official Public Dev Tasks (HF Streaming)">
+                <optgroup label="29 Official Public Dev Tasks (google/physical-engineerings-last-exam)">
                   {OFFLINE_29_DEV_TASKS.map((t) => (
                     <option key={t.id} value={t.id}>
                       {t.id} ({t.domain})
                     </option>
                   ))}
                 </optgroup>
-                {!isSmokeTask && !isOfficialDevTask && (
-                  <option value="__custom__">Custom Task: {selectedTaskId}</option>
+                {!isOfficialDevTask && (
+                  <option value="__custom__">Dataset Task: {selectedTaskId}</option>
                 )}
               </select>
             </div>
             <div className="mt-2 flex items-center gap-2">
               <input
                 type="text"
-                aria-label="Explicit task ID"
+                aria-label="Explicit dataset task ID"
                 value={selectedTaskId}
                 onChange={(e) => setSelectedTaskId(e.target.value)}
                 className="flex-1 px-3 py-1.5 text-xs font-mono bg-[#0B111E] border border-slate-800 rounded-md text-slate-300 focus:outline-none focus:border-amber-500"
-                placeholder="Or type any task ID"
+                placeholder="Or type any HF dataset task ID"
               />
               <button
                 type="button"
                 onClick={() => fetchHfTaskPreview(selectedTaskId)}
                 disabled={streamingPreview || !hfConfigured}
-                title={hfConfigured ? 'Stream instruction.md and input files for this single task' : 'Set HF_TOKEN in Secrets first'}
+                title={hfConfigured ? 'Stream instruction.md and input files for this dataset task' : 'Set HF_TOKEN in Secrets first'}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-50 text-amber-300 rounded-md whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>{streamingPreview ? 'Streaming...' : 'Stream Task from HF'}</span>
               </button>
             </div>
-            <label className="mt-2.5 flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={streamFromHf}
-                onChange={(e) => setStreamFromHf(e.target.checked)}
-                className="accent-amber-500 rounded"
-              />
-              <span>
-                Stream single-task files from <span className="font-mono text-slate-200">google/physical-engineerings-last-exam</span> using <span className="font-mono">HF_TOKEN</span>
-              </span>
-            </label>
             {streamError && (
               <div className="mt-2 text-[11px] text-red-300 font-mono">{streamError}</div>
             )}
@@ -902,14 +913,14 @@ export function ArtifactTestView({
           </div>
           <div>
             <label htmlFor="nim-spec" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Optional Starter Input Spec (for gated HF tasks)
+              Optional Extra Guidance File (extra_spec.txt)
             </label>
             <textarea
               id="nim-spec"
               rows={4}
               value={starterSpec}
               onChange={(e) => setStarterSpec(e.target.value)}
-              placeholder="Optional JSON/CSV parameters written to task_input.txt inside the isolated workdir..."
+              placeholder="Optional notes or constraints written to extra_spec.txt alongside streamed dataset files..."
               className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-amber-500 leading-relaxed"
             />
           </div>
@@ -923,28 +934,28 @@ export function ArtifactTestView({
                 {status?.configured ? 'NVIDIA_API_KEY OK' : 'NVIDIA_API_KEY unset'}
               </span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span className={hfConfigured ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+              <span className={hfConfigured ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
                 {hfConfigured ? 'HF_TOKEN OK' : 'HF_TOKEN unset'}
               </span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span>Isolated Python 3.11 workdir</span>
+              <span>Dataset-only Python 3.11 workdir</span>
             </div>
           ) : (
             <div className="text-xs text-slate-400">
               <span className="text-emerald-400 font-medium">Browser-direct /v1/chat/completions</span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span className={hfConfigured ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+              <span className={hfConfigured ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
                 {hfConfigured ? 'HF_TOKEN OK' : 'HF_TOKEN unset'}
               </span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span>Isolated Python 3.11 sandbox (/api/sandbox/*)</span>
+              <span>Dataset-only Python 3.11 sandbox (/api/sandbox/*)</span>
             </div>
           )}
 
           <button
             type="button"
             onClick={testBackend === 'nim' ? handleRunNimTest : handleRunLlamaTest}
-            disabled={running || (testBackend === 'nim' && !status?.configured)}
+            disabled={running || !hfConfigured || (testBackend === 'nim' && !status?.configured)}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
@@ -1046,11 +1057,35 @@ export function ArtifactTestView({
             )}
           </div>
 
+          <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-mono font-semibold text-amber-400">
+                artifacts/{result.taskId}/final_message.md
+              </div>
+              <span className="text-[11px] font-mono text-slate-400">
+                {result.files.filter((f) => Boolean(f.isDeliverable || isDeliverableFilePath(f.path))).length} deliverable(s)
+              </span>
+            </div>
+            <p className="text-xs text-slate-100 leading-relaxed whitespace-pre-wrap bg-[#0B111E] border border-slate-800/80 rounded p-3.5 max-h-60 overflow-y-auto">
+              {result.finalMessage || '(No final_message.md text emitted by model)'}
+            </p>
+            {result.templateReference?.available && (
+              <details className="pt-1">
+                <summary className="text-[11px] font-mono text-slate-400 hover:text-amber-300 cursor-pointer select-none">
+                  Post-run Cross-Check: submission-template baseline final_message.md (reference only)
+                </summary>
+                <pre className="mt-2 p-3 rounded bg-[#0B111E] border border-slate-800/90 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-56 overflow-y-auto leading-relaxed">
+                  {result.templateReference.finalMessage}
+                </pre>
+              </details>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-6 bg-[#0B111E] border border-slate-800/90 rounded-lg overflow-hidden">
               <div className="bg-[#111A2B] px-5 py-3.5 border-b border-slate-800/80 flex items-center justify-between gap-3">
                 <div className="text-xs font-semibold text-slate-100 font-mono">
-                  artifacts/{result.taskId}/
+                  artifacts/{result.taskId}/ ({result.files.length} files)
                 </div>
                 {activeFile && (
                   <button
@@ -1091,26 +1126,6 @@ export function ArtifactTestView({
                   {activeFile.content}
                 </pre>
               )}
-
-              <div className="bg-[#111A2B] px-5 py-4 border-t border-slate-800/80 space-y-3">
-                <div>
-                  <div className="text-[11px] font-mono text-amber-400 mb-1">final_message.md</div>
-                  <p className="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap">
-                    {result.finalMessage}
-                  </p>
-                </div>
-
-                {result.templateReference?.available && (
-                  <details className="pt-2 border-t border-slate-800/70">
-                    <summary className="text-[11px] font-mono text-slate-400 hover:text-amber-300 cursor-pointer select-none">
-                      Post-run Cross-Check: submission-template baseline final_message.md (reference only)
-                    </summary>
-                    <pre className="mt-2 p-3 rounded bg-[#0B111E] border border-slate-800/90 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-56 overflow-y-auto leading-relaxed">
-                      {result.templateReference.finalMessage}
-                    </pre>
-                  </details>
-                )}
-              </div>
             </div>
 
             <div className="lg:col-span-6 bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
