@@ -144,18 +144,28 @@ export function DevEvalLabView({
       finalMessage: string;
       deliverableCount: number;
       usable: boolean;
+      score?: number | null;
+      gradingStatus?: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+      gradingDetail?: string;
       failureCategory?: FailureCategory;
       failureReason?: string;
     }
   ) => {
     const existing = tasks.find((t) => t.id === taskId);
+    const resolvedScore =
+      typeof summary.score === 'number'
+        ? summary.score
+        : summary.usable
+        ? null
+        : 0.0;
     const updatedRecord: DevTaskRecord = {
       id: taskId,
       domain: existing?.domain || inferDomain(taskId),
       title: existing?.title || taskId.replace(/[-_]/g, ' '),
       status: summary.usable ? 'usable' : 'missing',
-      // Live 1-task runs verify deliverable creation only; true 0-1 benchmark scores come from eval/run.py manifest.json
-      score: summary.usable ? null : 0.0,
+      score: resolvedScore,
+      gradingStatus: summary.gradingStatus ?? (summary.usable ? 'ungraded' : 'graded'),
+      gradingDetail: summary.gradingDetail,
       tokensUsed: summary.tokensUsed,
       runtimeSec: summary.runtimeSec,
       deliverableCount: summary.deliverableCount,
@@ -245,7 +255,7 @@ export function DevEvalLabView({
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md transition-colors whitespace-nowrap"
                 >
                   <FolderUp className="w-3.5 h-3.5" />
-                  <span>Import artifacts/</span>
+                  <span>Import artifacts / runs</span>
                 </button>
                 <input
                   ref={dirInputRef}
@@ -362,13 +372,28 @@ export function DevEvalLabView({
                         </td>
                         <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-200">
                           {t.score !== null ? (
-                            t.score.toFixed(2)
+                            <span
+                              title={t.gradingDetail || (t.gradingStatus === 'provisional' ? 'Provisional NIM rubric score' : 'Graded score')}
+                              className={
+                                t.score >= 0.7
+                                  ? 'text-emerald-400'
+                                  : t.score > 0
+                                  ? 'text-amber-300'
+                                  : 'text-red-400'
+                              }
+                            >
+                              {t.score.toFixed(2)}
+                              {t.gradingStatus === 'provisional' ? '*' : ''}
+                            </span>
                           ) : t.status === 'usable' ? (
                             <span
-                              title="Deliverable written in live test; run eval/run.py & Import artifacts/ for verified grader score"
+                              title={
+                                t.gradingDetail ||
+                                'Deliverable written in live test; run eval/run.py & Import results.json for verified grader score'
+                              }
                               className="text-amber-300/90"
                             >
-                              Ungraded
+                              {t.gradingStatus === 'docker-required' ? 'Docker Req' : 'Ungraded'}
                             </span>
                           ) : (
                             '—'

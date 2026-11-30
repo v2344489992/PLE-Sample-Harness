@@ -25,6 +25,9 @@ interface ArtifactTestViewProps {
       finalMessage: string;
       deliverableCount: number;
       usable: boolean;
+      score?: number | null;
+      gradingStatus?: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+      gradingDetail?: string;
       failureCategory: FailureCategory;
       failureReason?: string;
     }
@@ -37,6 +40,26 @@ interface NimStatusResponse {
   datasetRepo?: string;
 }
 
+interface GradingCriterionResult {
+  id?: string;
+  description: string;
+  passed: boolean;
+  points?: number;
+  maxPoints?: number;
+  reason?: string;
+}
+
+interface GradingOutcome {
+  status: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+  score: number | null;
+  reward: number | null;
+  rewardScale: number;
+  mode: string;
+  detail: string;
+  verifierOutput?: string;
+  criteriaResults?: GradingCriterionResult[];
+}
+
 interface NimTestResult {
   ok: boolean;
   taskId: string;
@@ -47,6 +70,7 @@ interface NimTestResult {
     output_tokens: number;
   };
   finalMessage: string;
+  grading?: GradingOutcome;
   suggestedFailureCategory?: FailureCategory;
   failureReason?: string;
   skippedFiles?: Array<{ path: string; reason: string }>;
@@ -59,6 +83,8 @@ interface NimTestResult {
     model_api: string;
     harness_sha256_prefix: string;
     usable: boolean;
+    score?: number | null;
+    grading_status?: string;
     generated_at: string;
   };
   files: Array<{
@@ -271,12 +297,13 @@ export function ArtifactTestView({
       let typed: NimTestResult | null = null;
       let consecutivePollErrors = 0;
 
-      for (let poll = 0; poll < 300; poll++) {
+      for (let poll = 0; poll < 600; poll++) {
         await new Promise((r) => setTimeout(r, 2000));
         let statusData: {
           status?: 'running' | 'done' | 'error';
           turnsUsed?: number;
           maxTurns?: number;
+          statusMessage?: string;
           traceCount?: number;
           error?: string;
           result?: NimTestResult;
@@ -298,7 +325,9 @@ export function ArtifactTestView({
 
         if (statusData.status === 'running') {
           setNimProgress(
-            `Running Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 24} · ${statusData.traceCount || 0} trace events`
+            statusData.statusMessage
+              ? `Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 24} · ${statusData.statusMessage}`
+              : `Running Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 24} · ${statusData.traceCount || 0} trace events`
           );
           continue;
         }
@@ -336,6 +365,9 @@ export function ArtifactTestView({
           finalMessage: typed.finalMessage,
           deliverableCount,
           usable: typed.manifestPreview.usable,
+          score: typed.grading?.score ?? (typed.manifestPreview.usable ? null : 0),
+          gradingStatus: typed.grading?.status ?? (typed.manifestPreview.usable ? 'ungraded' : 'graded'),
+          gradingDetail: typed.grading?.detail,
           failureCategory: modelTag,
           failureReason: typed.failureReason,
         });
@@ -726,12 +758,14 @@ export function ArtifactTestView({
           sessionId,
           model: llamaModel,
           systemPrompt: sysPrompt,
+          finalMessage,
         }),
       });
       sessionId = null;
       const finishData = await safeReadJson<{
         error?: string;
         taskId: string;
+        grading?: GradingOutcome;
         manifestPreview: NimTestResult['manifestPreview'];
         files: NimTestResult['files'];
       }>(finishResp, 'Sandbox finish');
@@ -834,6 +868,7 @@ export function ArtifactTestView({
         durationMs: Date.now() - startedAt,
         usage: { input_tokens: totalIn, output_tokens: totalOut },
         finalMessage,
+        grading: finishData.grading,
         suggestedFailureCategory: modelTag,
         failureReason,
         skippedFiles: skippedWorkspaceFiles,
@@ -855,6 +890,9 @@ export function ArtifactTestView({
           finalMessage: typed.finalMessage,
           deliverableCount,
           usable: typed.manifestPreview.usable,
+          score: typed.grading?.score ?? (typed.manifestPreview.usable ? null : 0),
+          gradingStatus: typed.grading?.status ?? (typed.manifestPreview.usable ? 'ungraded' : 'graded'),
+          gradingDetail: typed.grading?.detail,
           failureCategory: modelTag,
           failureReason,
         });
@@ -886,6 +924,9 @@ export function ArtifactTestView({
       finalMessage: result.finalMessage,
       deliverableCount,
       usable: result.manifestPreview.usable,
+      score: result.grading?.score ?? (result.manifestPreview.usable ? null : 0),
+      gradingStatus: result.grading?.status ?? (result.manifestPreview.usable ? 'ungraded' : 'graded'),
+      gradingDetail: result.grading?.detail,
       failureCategory: selectedFailureCategory,
       failureReason: result.failureReason,
     });
@@ -1222,7 +1263,7 @@ export function ArtifactTestView({
         <div className="space-y-6">
           <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-5 space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-5 text-xs flex-1">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-5 text-xs flex-1">
                 <div>
                   <div className="text-slate-400">Artifact Status</div>
                   <div
@@ -1230,7 +1271,31 @@ export function ArtifactTestView({
                       result.manifestPreview.usable ? 'text-emerald-400' : 'text-red-400'
                     }`}
                   >
-                    {result.manifestPreview.usable ? 'Deliverable Written (Ungraded)' : 'No Deliverable Written'}
+                    {result.manifestPreview.usable ? 'Deliverable Written' : 'No Deliverable Written'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Grader Score</div>
+                  <div
+                    className={`font-mono tabular-nums font-semibold mt-1 ${
+                      result.grading?.score !== null && result.grading?.score !== undefined
+                        ? result.grading.score >= 0.7
+                          ? 'text-emerald-400'
+                          : result.grading.score > 0
+                          ? 'text-amber-300'
+                          : 'text-red-400'
+                        : 'text-amber-300/90'
+                    }`}
+                  >
+                    {result.grading?.score !== null && result.grading?.score !== undefined
+                      ? `${result.grading.score.toFixed(2)}${
+                          result.grading.status === 'provisional' ? ' (Rubric)' : ''
+                        }`
+                      : result.grading?.status === 'docker-required'
+                      ? 'Docker Req'
+                      : result.manifestPreview.usable
+                      ? 'Ungraded'
+                      : '0.00'}
                   </div>
                 </div>
                 <div>
@@ -1282,6 +1347,60 @@ export function ArtifactTestView({
                 </button>
               )}
             </div>
+
+            {result.grading && (
+              <div className="text-xs text-slate-200 bg-[#0B111E] border border-slate-800/80 rounded px-3.5 py-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-amber-400">
+                      Grader ({result.grading.mode}):{' '}
+                    </span>
+                    <span>{result.grading.detail}</span>
+                  </div>
+                </div>
+                {result.grading.criteriaResults && result.grading.criteriaResults.length > 0 && (
+                  <details className="pt-1">
+                    <summary className="text-[11px] font-mono text-amber-300/90 hover:text-amber-200 cursor-pointer select-none">
+                      View Criterion Breakdown ({result.grading.criteriaResults.filter((c) => c.passed).length}/
+                      {result.grading.criteriaResults.length} passed)
+                    </summary>
+                    <div className="mt-2 space-y-1.5 max-h-56 overflow-y-auto">
+                      {result.grading.criteriaResults.map((c, idx) => (
+                        <div
+                          key={`${c.id || idx}`}
+                          className="p-2 rounded bg-[#111A2B] border border-slate-800/90 flex items-start justify-between gap-3"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="text-[11px] text-slate-100">
+                              <span className="font-mono text-slate-400 mr-1.5">{c.id || `C${idx + 1}`}</span>
+                              {c.description}
+                            </div>
+                            {c.reason && <div className="text-[11px] text-slate-400">{c.reason}</div>}
+                          </div>
+                          <span
+                            className={`text-[11px] font-mono shrink-0 ${
+                              c.passed ? 'text-emerald-400' : 'text-red-400'
+                            }`}
+                          >
+                            {c.passed ? 'PASS' : 'FAIL'} ({c.points ?? (c.passed ? 1 : 0)}/{c.maxPoints ?? 1})
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
+                {result.grading.verifierOutput && (
+                  <details className="pt-1">
+                    <summary className="text-[11px] font-mono text-slate-400 hover:text-slate-200 cursor-pointer select-none">
+                      View Task Verifier Output
+                    </summary>
+                    <pre className="mt-2 p-2.5 rounded bg-[#111A2B] border border-slate-800/90 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-44 overflow-y-auto">
+                      {result.grading.verifierOutput}
+                    </pre>
+                  </details>
+                )}
+              </div>
+            )}
 
             {result.failureReason && (
               <div className="text-xs text-slate-300 bg-[#0B111E] border border-slate-800/80 rounded px-3 py-2">

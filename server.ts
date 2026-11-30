@@ -34,6 +34,119 @@ async function parseUpstreamJson<T = unknown>(resp: globalThis.Response, label: 
 const NIM_CHAT_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
 const PORT = Number(process.env.PORT || 3000);
 
+const NIM_MIN_INTERVAL_MS = 1400;
+let nimQueueTail: Promise<void> = Promise.resolve();
+let nimLastCallAt = 0;
+let nimCooldownUntil = 0;
+
+function parseNimRetryAfterMs(headers: globalThis.Headers): number {
+  const retryAfter = headers.get('retry-after')?.trim();
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(65000, Math.max(1500, Math.ceil(secs * 1000)));
+    }
+    const targetMs = Date.parse(retryAfter);
+    if (Number.isFinite(targetMs)) {
+      const diff = targetMs - Date.now();
+      if (diff > 0) return Math.min(65000, Math.max(1500, diff));
+    }
+  }
+  const resetRaw = headers.get('x-ratelimit-reset-requests')?.trim() || headers.get('ratelimit-reset')?.trim();
+  if (resetRaw) {
+    const secs = Number(resetRaw.replace(/s$/i, ''));
+    if (Number.isFinite(secs) && secs > 0 && secs <= 120) {
+      return Math.min(65000, Math.max(1500, Math.ceil(secs * 1000)));
+    }
+  }
+  return 0;
+}
+
+async function runSerializedNimFetch(fn: () => Promise<globalThis.Response>): Promise<globalThis.Response> {
+  const prev = nimQueueTail;
+  let release!: () => void;
+  nimQueueTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    const now = Date.now();
+    const waitMs = Math.max(0, nimLastCallAt + NIM_MIN_INTERVAL_MS - now, nimCooldownUntil - now);
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    nimLastCallAt = Date.now();
+    return await fn();
+  } finally {
+    nimLastCallAt = Date.now();
+    release();
+  }
+}
+
+async function callNimChatWithBackoff(
+  apiKey: string,
+  payload: Record<string, unknown>,
+  opts?: {
+    maxAttempts?: number;
+    timeoutMs?: number;
+    onBackoff?: (info: { attempt: number; maxAttempts: number; status: number; waitMs: number }) => void;
+  }
+): Promise<globalThis.Response> {
+  const maxAttempts = opts?.maxAttempts ?? 7;
+  const timeoutMs = opts?.timeoutMs ?? 90000;
+  let lastResp: globalThis.Response | null = null;
+  let lastErr: unknown = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const resp = await runSerializedNimFetch(() =>
+        fetch(NIM_CHAT_URL, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+      );
+      lastResp = resp;
+      if (resp.ok || (resp.status >= 400 && resp.status < 500 && resp.status !== 429)) {
+        return resp;
+      }
+      if (attempt < maxAttempts - 1) {
+        const headerWait = resp.status === 429 ? parseNimRetryAfterMs(resp.headers) : 0;
+        const expWait = Math.min(45000, Math.round(4000 * Math.pow(1.75, attempt))) + Math.floor(Math.random() * 1000);
+        const waitMs = Math.max(headerWait, expWait);
+        nimCooldownUntil = Math.max(nimCooldownUntil, Date.now() + waitMs);
+        opts?.onBackoff?.({
+          attempt: attempt + 1,
+          maxAttempts,
+          status: resp.status,
+          waitMs,
+        });
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts - 1) {
+        const waitMs = Math.min(30000, 3000 * (attempt + 1)) + Math.floor(Math.random() * 600);
+        opts?.onBackoff?.({
+          attempt: attempt + 1,
+          maxAttempts,
+          status: 0,
+          waitMs,
+        });
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
+  }
+
+  if (lastResp) return lastResp;
+  throw lastErr instanceof Error ? lastErr : new Error('NVIDIA NIM request failed after retries');
+}
+
 const VALID_FAILURE_CATEGORIES = [
   'None',
   'Drawing Callout',
@@ -129,13 +242,12 @@ async function classifyFailureWithModel(params: {
   };
 
   try {
-    const resp = await fetch(NIM_CHAT_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
+    if (Date.now() < nimCooldownUntil) {
+      return heuristicFallback();
+    }
+    const resp = await callNimChatWithBackoff(
+      apiKey,
+      {
         model: modelName,
         messages: [
           {
@@ -160,9 +272,9 @@ async function classifyFailureWithModel(params: {
         ],
         max_tokens: 180,
         temperature: 0,
-      }),
-      signal: AbortSignal.timeout(20000),
-    });
+      },
+      { maxAttempts: 2, timeoutMs: 20000 }
+    );
 
     if (!resp.ok) return heuristicFallback();
     const data = (await resp.json()) as {
@@ -262,12 +374,56 @@ interface HfTreeEntry {
   size?: number;
 }
 
+interface HfTestEntry {
+  repoPath: string;
+  relPath: string;
+  size: number;
+}
+
 interface StreamedHfTask {
   taskId: string;
   instruction: string;
   taskToml: string;
   workspaceFiles: Array<{ relPath: string; size: number; buffer: Buffer }>;
   skippedFiles: Array<{ path: string; reason: string }>;
+  testEntries: HfTestEntry[];
+}
+
+async function fetchHfFileBuffer(repoPath: string, hfToken: string): Promise<Buffer> {
+  const encodedPath = repoPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const fileUrl = `https://huggingface.co/datasets/${HF_DATASET_REPO}/resolve/main/${encodedPath}`;
+  let resp = await fetch(fileUrl, {
+    headers: {
+      Authorization: `Bearer ${hfToken}`,
+      'User-Agent': 'ple-submission-workbench',
+    },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(60000),
+  });
+
+  for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
+    const location = resp.headers.get('location');
+    if (!location) break;
+    const nextUrl = new URL(location, fileUrl);
+    const isHfHost = nextUrl.hostname === 'huggingface.co' || nextUrl.hostname.endsWith('.huggingface.co');
+    resp = await fetch(nextUrl.toString(), {
+      headers: isHfHost
+        ? { Authorization: `Bearer ${hfToken}`, 'User-Agent': 'ple-submission-workbench' }
+        : { 'User-Agent': 'ple-submission-workbench' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(60000),
+    });
+  }
+
+  if (!resp.ok) {
+    const errBody = await resp.text().catch(() => '');
+    throw new Error(`Failed streaming ${repoPath} (HTTP ${resp.status}): ${errBody.slice(0, 240)}`);
+  }
+  const ab = await resp.arrayBuffer();
+  return Buffer.from(ab);
 }
 
 async function streamSingleHfTask(
@@ -316,47 +472,11 @@ async function streamSingleHfTask(
   let taskToml = '';
   const workspaceFiles: Array<{ relPath: string; size: number; buffer: Buffer }> = [];
   const skippedFiles: Array<{ path: string; reason: string }> = [];
+  const testEntries: HfTestEntry[] = [];
 
   let totalStreamedBytes = 0;
   const MAX_FILE_BYTES = 100 * 1024 * 1024;
   const MAX_TOTAL_BYTES = 350 * 1024 * 1024;
-
-  const fetchHfFileBuffer = async (repoPath: string): Promise<Buffer> => {
-    const encodedPath = repoPath
-      .split('/')
-      .map((seg) => encodeURIComponent(seg))
-      .join('/');
-    const fileUrl = `https://huggingface.co/datasets/${HF_DATASET_REPO}/resolve/main/${encodedPath}`;
-    let resp = await fetch(fileUrl, {
-      headers: {
-        Authorization: `Bearer ${hfToken}`,
-        'User-Agent': 'ple-submission-workbench',
-      },
-      redirect: 'manual',
-      signal: AbortSignal.timeout(60000),
-    });
-
-    for (let hop = 0; hop < 5 && resp.status >= 300 && resp.status < 400; hop++) {
-      const location = resp.headers.get('location');
-      if (!location) break;
-      const nextUrl = new URL(location, fileUrl);
-      const isHfHost = nextUrl.hostname === 'huggingface.co' || nextUrl.hostname.endsWith('.huggingface.co');
-      resp = await fetch(nextUrl.toString(), {
-        headers: isHfHost
-          ? { Authorization: `Bearer ${hfToken}`, 'User-Agent': 'ple-submission-workbench' }
-          : { 'User-Agent': 'ple-submission-workbench' },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(60000),
-      });
-    }
-
-    if (!resp.ok) {
-      const errBody = await resp.text().catch(() => '');
-      throw new Error(`Failed streaming ${repoPath} (HTTP ${resp.status}): ${errBody.slice(0, 240)}`);
-    }
-    const ab = await resp.arrayBuffer();
-    return Buffer.from(ab);
-  };
 
   const toFetch: Array<{ repoPath: string; mappedRel: string; size: number }> = [];
   let instructionPath: string | null = null;
@@ -367,8 +487,19 @@ async function streamSingleHfTask(
     const relFromTask = entry.path.slice(prefix.length);
     const size = Number(entry.size || 0);
 
-    // Exclude verifier/reference folders and Docker MCP server source boilerplate
-    if (relFromTask.startsWith('tests/') || relFromTask.startsWith('solution/') || relFromTask === 'environment/Dockerfile') {
+    // Record tests/ metadata separately for post-run grading; never copy tests/ into agent workdir
+    if (relFromTask.startsWith('tests/')) {
+      testEntries.push({
+        repoPath: entry.path,
+        relPath: relFromTask.slice('tests/'.length),
+        size,
+      });
+      skippedFiles.push({ path: relFromTask, reason: 'excluded-grader-or-docker' });
+      continue;
+    }
+
+    // Exclude reference solution & Docker MCP server source boilerplate
+    if (relFromTask.startsWith('solution/') || relFromTask === 'environment/Dockerfile') {
       skippedFiles.push({ path: relFromTask, reason: 'excluded-grader-or-docker' });
       continue;
     }
@@ -410,8 +541,8 @@ async function streamSingleHfTask(
   }
 
   const [instrBuf, tomlBuf] = await Promise.all([
-    fetchHfFileBuffer(instructionPath || `tasks/${taskId}/instruction.md`).catch(() => null),
-    tomlPath ? fetchHfFileBuffer(tomlPath).catch(() => null) : Promise.resolve(null),
+    fetchHfFileBuffer(instructionPath || `tasks/${taskId}/instruction.md`, hfToken).catch(() => null),
+    tomlPath ? fetchHfFileBuffer(tomlPath, hfToken).catch(() => null) : Promise.resolve(null),
   ]);
   if (instrBuf) instruction = instrBuf.toString('utf8').trim();
   if (tomlBuf) taskToml = tomlBuf.toString('utf8').trim();
@@ -420,7 +551,7 @@ async function streamSingleHfTask(
     const BATCH = 6;
     for (let i = 0; i < toFetch.length; i += BATCH) {
       const slice = toFetch.slice(i, i + BATCH);
-      const buffers = await Promise.all(slice.map((item) => fetchHfFileBuffer(item.repoPath)));
+      const buffers = await Promise.all(slice.map((item) => fetchHfFileBuffer(item.repoPath, hfToken)));
       slice.forEach((item, idx) => {
         workspaceFiles.push({ relPath: item.mappedRel, size: buffers[idx].byteLength, buffer: buffers[idx] });
       });
@@ -437,7 +568,401 @@ async function streamSingleHfTask(
     taskToml,
     workspaceFiles,
     skippedFiles,
+    testEntries,
   };
+}
+
+interface TaskCriterionResult {
+  id?: string;
+  description: string;
+  passed: boolean;
+  points?: number;
+  maxPoints?: number;
+  reason?: string;
+}
+
+interface TaskGradingOutcome {
+  status: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+  score: number | null;
+  reward: number | null;
+  rewardScale: number;
+  mode: string;
+  detail: string;
+  verifierOutput?: string;
+  criteriaResults?: TaskCriterionResult[];
+}
+
+function parseTaskTomlMeta(taskToml: string): { gradingMode: string; rewardScale: number } {
+  const modeMatch = taskToml.match(/^\s*grading\s*=\s*["']([^"']+)["']/m);
+  const scaleMatch = taskToml.match(/^\s*reward_scale\s*=\s*([0-9]+(?:\.[0-9]+)?)/m);
+  const parsedScale = scaleMatch ? Number(scaleMatch[1]) : 1.0;
+  return {
+    gradingMode: modeMatch ? modeMatch[1].trim() : 'unknown',
+    rewardScale: Number.isFinite(parsedScale) && parsedScale > 0 ? parsedScale : 1.0,
+  };
+}
+
+async function extractDeliverableTextSnippet(
+  workdir: string,
+  relPath: string,
+  extraPythonPath: string
+): Promise<string> {
+  const fullPath = resolveConfinedPath(workdir, relPath);
+  if (!fs.existsSync(fullPath)) return '';
+  const ext = path.extname(relPath).toLowerCase();
+  if (ext === '.pdf' || ext === '.docx' || ext === '.xlsx') {
+    const pyExtract = `
+import os, sys, zipfile, xml.etree.ElementTree as ET
+p = sys.argv[1]
+ext = os.path.splitext(p)[1].lower()
+if ext == '.pdf':
+    try:
+        from pypdf import PdfReader
+        r = PdfReader(p)
+        print('\\n'.join((page.extract_text() or '') for page in r.pages[:25]))
+    except Exception as e:
+        print(f'[PDF extract error: {e}]')
+elif ext in ('.docx', '.xlsx'):
+    try:
+        with zipfile.ZipFile(p) as z:
+            texts = []
+            for name in sorted(z.namelist()):
+                if name.endswith('.xml') and ('document' in name or 'sheet' in name or 'sharedStrings' in name):
+                    root = ET.fromstring(z.read(name))
+                    texts.append(' '.join(t.strip() for t in root.itertext() if t and t.strip()))
+            print('\\n'.join(texts))
+    except Exception as e:
+        print(f'[OOXML extract error: {e}]')
+`;
+    try {
+      const { stdout } = await execFileAsync('python3', ['-c', pyExtract, fullPath], {
+        cwd: workdir,
+        timeout: 15000,
+        maxBuffer: 2 * 1024 * 1024,
+        env: { ...process.env, PYTHONPATH: extraPythonPath },
+      });
+      return stdout.trim().slice(0, 14000);
+    } catch {
+      return '';
+    }
+  }
+  const buf = fs.readFileSync(fullPath);
+  if (isBinaryBuffer(buf, relPath)) {
+    return `[Binary deliverable: ${relPath}, ${buf.byteLength} bytes]`;
+  }
+  return buf.subarray(0, 16000).toString('utf8');
+}
+
+async function gradeTaskDeliverables(params: {
+  taskId: string;
+  hfToken: string;
+  taskToml: string;
+  testEntries: HfTestEntry[];
+  workdir: string;
+  producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }>;
+  finalMessage: string;
+  instruction: string;
+  apiKey?: string;
+  modelName?: string;
+}): Promise<TaskGradingOutcome> {
+  const {
+    taskId,
+    hfToken,
+    taskToml,
+    testEntries,
+    workdir,
+    producedFiles,
+    finalMessage,
+    instruction,
+    apiKey,
+    modelName,
+  } = params;
+
+  const { gradingMode, rewardScale } = parseTaskTomlMeta(taskToml);
+  const deliverables = producedFiles.filter((f) => Boolean(f.isDeliverable));
+  if (deliverables.length === 0) {
+    return {
+      status: 'graded',
+      score: 0,
+      reward: 0,
+      rewardScale,
+      mode: gradingMode || 'no-deliverable',
+      detail: 'No new or modified deliverable file was written to disk (PLE scores missing deliverables as 0.00).',
+    };
+  }
+
+  if (testEntries.length === 0) {
+    return {
+      status: 'ungraded',
+      score: null,
+      reward: null,
+      rewardScale,
+      mode: gradingMode || 'unknown',
+      detail: `No tests/ files found for ${taskId} in ${HF_DATASET_REPO}.`,
+    };
+  }
+
+  const verifierRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ple-verifier-'));
+  const verifierAppDir = path.join(verifierRoot, 'app');
+  const verifierTestsDir = path.join(verifierRoot, 'tests');
+  const verifierLogsDir = path.join(verifierRoot, 'logs', 'verifier');
+  const verifierAgentDir = path.join(verifierRoot, 'logs', 'agent');
+
+  try {
+    fs.mkdirSync(verifierAppDir, { recursive: true });
+    fs.mkdirSync(verifierTestsDir, { recursive: true });
+    fs.mkdirSync(verifierLogsDir, { recursive: true });
+    fs.mkdirSync(verifierAgentDir, { recursive: true });
+
+    fs.cpSync(workdir, verifierAppDir, { recursive: true });
+    fs.writeFileSync(path.join(verifierAgentDir, 'final_message.md'), finalMessage || '', 'utf8');
+    if (!fs.existsSync(path.join(verifierAppDir, 'final_message.md'))) {
+      fs.writeFileSync(path.join(verifierAppDir, 'final_message.md'), finalMessage || '', 'utf8');
+    }
+
+    let downloadedBytes = 0;
+    const toDownload = testEntries.filter((e) => {
+      if (e.size > 25 * 1024 * 1024) return false;
+      if (downloadedBytes + e.size > 35 * 1024 * 1024) return false;
+      downloadedBytes += e.size;
+      return true;
+    });
+
+    const BATCH = 6;
+    for (let i = 0; i < toDownload.length; i += BATCH) {
+      const slice = toDownload.slice(i, i + BATCH);
+      const buffers = await Promise.all(
+        slice.map((item) => fetchHfFileBuffer(item.repoPath, hfToken).catch(() => null))
+      );
+      slice.forEach((item, idx) => {
+        const buf = buffers[idx];
+        if (!buf) return;
+        const dest = resolveConfinedPath(verifierTestsDir, item.relPath);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, buf);
+      });
+    }
+
+    const wheelPaths: string[] = [];
+    const criteriaFiles: string[] = [];
+    const walkTests = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walkTests(full);
+        } else if (entry.isFile()) {
+          if (entry.name.endsWith('.whl')) wheelPaths.push(full);
+          if (/criteria.*\.json$/i.test(entry.name)) criteriaFiles.push(full);
+        }
+      }
+    };
+    walkTests(verifierTestsDir);
+
+    const extraPythonPath = [verifierTestsDir, verifierAppDir, ...wheelPaths, process.env.PYTHONPATH || '']
+      .filter(Boolean)
+      .join(':');
+
+    let verifierOutput = '';
+    let verifierExitCode = -1;
+    const testShPath = path.join(verifierTestsDir, 'test.sh');
+    if (fs.existsSync(testShPath)) {
+      const rawScript = fs.readFileSync(testShPath, 'utf8');
+      const patchedScript = rawScript
+        .replace(/\/logs\/verifier/g, verifierLogsDir)
+        .replace(/\/logs\/agent/g, verifierAgentDir)
+        .replace(/(?<![A-Za-z0-9_])\/tests(?=\/|\b)/g, verifierTestsDir)
+        .replace(/(?<![A-Za-z0-9_])\/app(?=\/|\b)/g, verifierAppDir);
+      const runnerSh = path.join(verifierRoot, 'run_verifier.sh');
+      fs.writeFileSync(runnerSh, patchedScript, { mode: 0o755 });
+
+      try {
+        const { stdout, stderr } = await execFileAsync('bash', [runnerSh], {
+          cwd: verifierAppDir,
+          timeout: 45000,
+          maxBuffer: 4 * 1024 * 1024,
+          env: {
+            ...process.env,
+            PYTHONPATH: extraPythonPath,
+            VERIFIER_DIR: verifierLogsDir,
+            TEST_DIR: verifierTestsDir,
+            WORKDIR: verifierAppDir,
+            ...(apiKey
+              ? {
+                  JUDGE_BASE_URL: 'https://integrate.api.nvidia.com/v1',
+                  JUDGE_API_KEY: apiKey,
+                  JUDGE_MODEL: modelName || 'nvidia/nemotron-3-ultra-550b-a55b',
+                  OPENAI_BASE_URL: 'https://integrate.api.nvidia.com/v1',
+                  OPENAI_API_KEY: apiKey,
+                }
+              : {}),
+          },
+        });
+        verifierExitCode = 0;
+        verifierOutput = `${stdout}\n${stderr}`.trim();
+      } catch (verErr: unknown) {
+        const e = verErr as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+        verifierExitCode = typeof e.code === 'number' ? e.code : 1;
+        verifierOutput = `${e.stdout || ''}\n${e.stderr || e.message || ''}`.trim();
+      }
+    }
+
+    const rewardTxtPath = path.join(verifierLogsDir, 'reward.txt');
+    const rewardJsonPath = path.join(verifierLogsDir, 'reward.json');
+    if (fs.existsSync(rewardTxtPath)) {
+      const rawReward = Number(fs.readFileSync(rewardTxtPath, 'utf8').trim());
+      if (Number.isFinite(rawReward)) {
+        const score = Math.min(1, Math.max(0, rawReward / rewardScale));
+        return {
+          status: 'graded',
+          score: Number(score.toFixed(4)),
+          reward: Number(rawReward.toFixed(4)),
+          rewardScale,
+          mode: gradingMode === 'unknown' ? 'checks' : gradingMode,
+          detail: `Scored by task verifier (${taskId}/tests/test.sh -> reward=${rawReward}/${rewardScale}).`,
+          verifierOutput: verifierOutput.slice(0, 2000),
+        };
+      }
+    } else if (fs.existsSync(rewardJsonPath)) {
+      try {
+        const rj = JSON.parse(fs.readFileSync(rewardJsonPath, 'utf8')) as { reward?: number; score?: number };
+        const rawReward = typeof rj.reward === 'number' ? rj.reward : typeof rj.score === 'number' ? rj.score * rewardScale : NaN;
+        if (Number.isFinite(rawReward)) {
+          const score = Math.min(1, Math.max(0, rawReward / rewardScale));
+          return {
+            status: 'graded',
+            score: Number(score.toFixed(4)),
+            reward: Number(rawReward.toFixed(4)),
+            rewardScale,
+            mode: gradingMode === 'unknown' ? 'checks' : gradingMode,
+            detail: `Scored by task verifier (${taskId}/tests/test.sh -> reward.json).`,
+            verifierOutput: verifierOutput.slice(0, 2000),
+          };
+        }
+      } catch {
+        // continue to fallback
+      }
+    }
+
+    const modMatch = verifierOutput.match(/No module named ['"]([^'"]+)['"]/i);
+    const cmdMatch = verifierOutput.match(/([A-Za-z0-9_.-]+): command not found/i);
+    const missingDep = modMatch?.[1] || cmdMatch?.[1] || '';
+
+    if (criteriaFiles.length > 0 && apiKey) {
+      try {
+        const criteriaText = fs.readFileSync(criteriaFiles[0], 'utf8').slice(0, 14000);
+        const extractedDeliverables: Array<{ path: string; excerpt: string }> = [];
+        for (const deliv of deliverables.slice(0, 6)) {
+          const excerpt = await extractDeliverableTextSnippet(verifierAppDir, deliv.path, extraPythonPath);
+          extractedDeliverables.push({
+            path: deliv.path,
+            excerpt: excerpt || deliv.content.slice(0, 6000),
+          });
+        }
+
+        const judgeResp = await callNimChatWithBackoff(
+          apiKey,
+          {
+            model: modelName || 'nvidia/nemotron-3-ultra-550b-a55b',
+            messages: [
+              {
+                role: 'system',
+                content:
+                  'You are a strict engineering benchmark grader. Evaluate the produced deliverables against EVERY item in criteria.json. Return ONLY valid JSON matching: {"criteriaResults":[{"id":"...","description":"...","passed":true,"points":1,"maxPoints":1,"reason":"concise justification"}],"summary":"1 sentence"}. Do not give credit for missing calculations, wrong values, or unaddressed requirements.',
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  taskId,
+                  instruction: instruction.slice(0, 2500),
+                  criteriaJson: criteriaText,
+                  deliverables: extractedDeliverables,
+                  finalMessage: finalMessage.slice(0, 2500),
+                  partialVerifierOutput: verifierOutput.slice(0, 1200),
+                }),
+              },
+            ],
+            max_tokens: 2048,
+            temperature: 0,
+          },
+          { maxAttempts: 4, timeoutMs: 60000 }
+        );
+
+        if (judgeResp.ok) {
+          const jData = (await judgeResp.json()) as {
+            choices?: Array<{ message?: { content?: string | null } }>;
+          };
+          const raw = (jData.choices?.[0]?.message?.content || '').trim();
+          const m = raw.match(/\{[\s\S]*\}/);
+          if (m) {
+            const parsed = JSON.parse(m[0]) as {
+              criteriaResults?: Array<{
+                id?: string;
+                description?: string;
+                passed?: boolean;
+                points?: number;
+                maxPoints?: number;
+                reason?: string;
+              }>;
+              summary?: string;
+            };
+            const list = Array.isArray(parsed.criteriaResults) ? parsed.criteriaResults : [];
+            if (list.length > 0) {
+              const normalized: TaskCriterionResult[] = list.map((item, idx) => {
+                const passed = Boolean(item.passed);
+                const maxPts = typeof item.maxPoints === 'number' && item.maxPoints > 0 ? item.maxPoints : 1;
+                const pts =
+                  typeof item.points === 'number'
+                    ? Math.min(maxPts, Math.max(0, item.points))
+                    : passed
+                    ? maxPts
+                    : 0;
+                return {
+                  id: item.id || `C${idx + 1}`,
+                  description: String(item.description || `Criterion ${idx + 1}`).slice(0, 220),
+                  passed,
+                  points: pts,
+                  maxPoints: maxPts,
+                  reason: item.reason ? String(item.reason).slice(0, 260) : undefined,
+                };
+              });
+              const totalMax = normalized.reduce((acc, c) => acc + (c.maxPoints ?? 1), 0) || normalized.length;
+              const earned = normalized.reduce((acc, c) => acc + (c.points ?? (c.passed ? 1 : 0)), 0);
+              const score = Math.min(1, Math.max(0, earned / totalMax));
+              const passedCount = normalized.filter((c) => c.passed).length;
+              return {
+                status: 'provisional',
+                score: Number(score.toFixed(4)),
+                reward: Number((score * rewardScale).toFixed(4)),
+                rewardScale,
+                mode: 'nim-rubric',
+                detail: `Provisional NIM rubric grade (${passedCount}/${normalized.length} criteria passed against tests/grader/criteria.json${
+                  missingDep ? `; native verifier lacked '${missingDep}'` : ''
+                }).`,
+                criteriaResults: normalized,
+                verifierOutput: verifierOutput.slice(0, 1500),
+              };
+            }
+          }
+        }
+      } catch {
+        // fall through to docker-required outcome
+      }
+    }
+
+    return {
+      status: 'docker-required',
+      score: null,
+      reward: null,
+      rewardScale,
+      mode: gradingMode || 'docker',
+      detail: missingDep
+        ? `Requires Docker task container to grade (missing '${missingDep}' in web sandbox). Run 'uv run python eval/run.py' locally and import results.json.`
+        : `Task verifier exited (${verifierExitCode}) without reward.txt in web sandbox. Run 'uv run python eval/run.py' locally and import results.json.`,
+      verifierOutput: verifierOutput.slice(0, 2000),
+    };
+  } finally {
+    fs.rmSync(verifierRoot, { recursive: true, force: true });
+  }
 }
 
 function isBinaryBuffer(buf: Buffer, filePath: string): boolean {
@@ -606,6 +1131,9 @@ interface SandboxSession {
   id: string;
   taskId: string;
   workdir: string;
+  taskToml: string;
+  instruction: string;
+  testEntries: HfTestEntry[];
   initialSnapshots: Map<string, string>;
   scratchScripts: Set<string>;
   createdAt: number;
@@ -766,6 +1294,7 @@ async function runApp() {
     httpStatus: number;
     turnsUsed: number;
     maxTurns: number;
+    statusMessage?: string;
     trace: NimTraceEntry[];
     error?: string;
     result?: Record<string, unknown>;
@@ -847,33 +1376,25 @@ async function runApp() {
         return current.some((f) => Boolean(f.isDeliverable));
       };
 
-      const callNimWithRetry = async (payload: Record<string, unknown>) => {
-        let lastResp: globalThis.Response | null = null;
-        let lastErr: unknown = null;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            const resp = await fetch(NIM_CHAT_URL, {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${apiKey}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify(payload),
-              signal: AbortSignal.timeout(90000),
+      const callNimWithRetry = async (payload: Record<string, unknown>, maxAttempts = 7, timeoutMs = 90000) => {
+        const resp = await callNimChatWithBackoff(apiKey, payload, {
+          maxAttempts,
+          timeoutMs,
+          onBackoff: ({ attempt, maxAttempts: totalAttempts, status, waitMs }) => {
+            const waitSec = Math.max(1, Math.ceil(waitMs / 1000));
+            const reason = status === 429 ? 'NVIDIA NIM 429 rate limit' : status ? `NIM HTTP ${status}` : 'NIM network error';
+            job.statusMessage = `${reason} — backing off ${waitSec}s before retry ${attempt + 1}/${totalAttempts}...`;
+            trace.push({
+              step: trace.length + 1,
+              direction: 'orchestrator->harness',
+              type: 'warn',
+              summary: job.statusMessage,
+              payload: { status, attempt, maxAttempts: totalAttempts, waitMs },
             });
-            lastResp = resp;
-            if (resp.ok || (resp.status >= 400 && resp.status < 500 && resp.status !== 429)) {
-              return resp;
-            }
-          } catch (err) {
-            lastErr = err;
-          }
-          if (attempt < 2) {
-            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-          }
-        }
-        if (lastResp) return lastResp;
-        throw lastErr instanceof Error ? lastErr : new Error('NIM request failed after retries');
+          },
+        });
+        job.statusMessage = undefined;
+        return resp;
       };
 
       trace.push({
@@ -964,9 +1485,25 @@ async function runApp() {
 
         if (!nimResp.ok) {
           const errText = await nimResp.text();
+          if (nimResp.status === 429 && hasDeliverableOnDisk()) {
+            trace.push({
+              step: trace.length + 1,
+              direction: 'orchestrator->harness',
+              type: 'warn',
+              summary: `Stopped after Turn ${turn + 1} due to persistent NIM 429; preserving deliverables already written to disk.`,
+              payload: { status: 429, body: errText.slice(0, 300) },
+            });
+            finalMessage =
+              finalMessage ||
+              `Agent stopped at Turn ${turn + 1}/${maxTurns} because NVIDIA NIM returned persistent HTTP 429 (Too Many Requests), but deliverables written earlier on disk were preserved.`;
+            break;
+          }
           job.status = 'error';
-          job.httpStatus = 502;
-          job.error = `NVIDIA NIM returned HTTP ${nimResp.status}: ${errText.slice(0, 500)}`;
+          job.httpStatus = nimResp.status === 429 ? 429 : 502;
+          job.error =
+            nimResp.status === 429
+              ? `NVIDIA NIM returned HTTP 429 (Too Many Requests) after 7 paced retries. Wait ~60 seconds for your NVIDIA_API_KEY rate-limit window to reset, choose a faster NIM model (e.g. nvidia/nemotron-3.5-lightning-30b-a3b), or switch to Local llama.cpp.\n\nUpstream response: ${errText.slice(0, 300)}`
+              : `NVIDIA NIM returned HTTP ${nimResp.status}: ${errText.slice(0, 500)}`;
           return;
         }
 
@@ -1146,13 +1683,8 @@ async function runApp() {
               return `#${t.step} [${t.type}] ${t.summary}${out ? ` => ${out}` : ''}`;
             })
             .join('\n');
-          const wrapResp = await fetch(NIM_CHAT_URL, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
+          const wrapResp = await callNimWithRetry(
+            {
               model: modelName,
               messages: [
                 {
@@ -1174,9 +1706,10 @@ async function runApp() {
               ],
               max_tokens: 1024,
               temperature: 0.2,
-            }),
-            signal: AbortSignal.timeout(45000),
-          });
+            },
+            3,
+            45000
+          );
           if (wrapResp.ok) {
             const wrapData = await parseUpstreamJson<{
               choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
@@ -1234,6 +1767,54 @@ async function runApp() {
       });
 
       const usable = deliverablePaths.length > 0;
+      job.statusMessage = usable ? 'Grading deliverables against task verifier...' : undefined;
+
+      let grading: TaskGradingOutcome = {
+        status: usable ? 'ungraded' : 'graded',
+        score: usable ? null : 0,
+        reward: usable ? null : 0,
+        rewardScale: 1,
+        mode: usable ? 'ungraded' : 'no-deliverable',
+        detail: usable
+          ? 'Deliverable written; post-run grading unavailable.'
+          : 'No new or modified deliverable file was written to disk (PLE scores missing deliverables as 0.00).',
+      };
+      try {
+        grading = await gradeTaskDeliverables({
+          taskId,
+          hfToken,
+          taskToml: streamed.taskToml,
+          testEntries: streamed.testEntries,
+          workdir: tempWorkdir,
+          producedFiles,
+          finalMessage,
+          instruction: effectiveInstruction,
+          apiKey,
+          modelName,
+        });
+      } catch (gradeErr) {
+        grading = {
+          status: usable ? 'ungraded' : 'graded',
+          score: usable ? null : 0,
+          reward: usable ? null : 0,
+          rewardScale: 1,
+          mode: 'grader-error',
+          detail: gradeErr instanceof Error ? gradeErr.message : 'Post-run grading failed.',
+        };
+      } finally {
+        job.statusMessage = undefined;
+      }
+
+      trace.push({
+        step: trace.length + 1,
+        direction: 'orchestrator->harness',
+        type: 'log',
+        summary: `Post-run grading (${grading.mode}): ${
+          grading.score !== null ? `score ${grading.score.toFixed(2)}` : grading.status
+        } — ${grading.detail.slice(0, 120)}`,
+        payload: grading,
+      });
+
       const templateFinalMessage = await fetchSubmissionTemplateReference(taskId);
 
       const classification = await classifyFailureWithModel({
@@ -1268,6 +1849,7 @@ async function runApp() {
           output_tokens: totalOutputTokens,
         },
         finalMessage,
+        grading,
         suggestedFailureCategory: classification.failureCategory,
         failureReason: classification.failureReason,
         skippedFiles: streamedSkippedWorkspaceFiles,
@@ -1280,6 +1862,8 @@ async function runApp() {
           model_api: `openai-compatible/${modelName}`,
           harness_sha256_prefix: harnessHash,
           usable,
+          score: grading.score,
+          grading_status: grading.status,
           generated_at: new Date().toISOString(),
         },
         files: producedFiles,
@@ -1374,6 +1958,7 @@ async function runApp() {
       status: job.status,
       turnsUsed: job.turnsUsed,
       maxTurns: job.maxTurns,
+      statusMessage: job.statusMessage,
       traceCount: job.trace.length,
       error: job.error,
       result: job.status === 'done' ? job.result : undefined,
@@ -1461,6 +2046,9 @@ async function runApp() {
         id: sessionId,
         taskId: rawTaskId,
         workdir,
+        taskToml: streamed.taskToml,
+        instruction: streamedInstruction,
+        testEntries: streamed.testEntries,
         initialSnapshots: snapshotDirectory(workdir),
         scratchScripts: new Set<string>(),
         createdAt: Date.now(),
@@ -1506,7 +2094,7 @@ async function runApp() {
     res.json({ ok: true, output, hasDeliverable });
   });
 
-  app.post('/api/sandbox/finish', (req: Request, res: Response) => {
+  app.post('/api/sandbox/finish', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>;
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : '';
     const session = sandboxSessions.get(sessionId);
@@ -1517,10 +2105,49 @@ async function runApp() {
 
     const modelName = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gemma4-26b-a4b';
     const systemPrompt = typeof body.systemPrompt === 'string' ? body.systemPrompt : '';
+    const finalMessage = typeof body.finalMessage === 'string' ? body.finalMessage : '';
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    const nimKey = process.env.NVIDIA_API_KEY?.trim() || '';
 
     try {
       const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
       collectFilesRecursive(session.workdir, session.workdir, producedFiles, session.initialSnapshots, session.scratchScripts);
+      const usable = producedFiles.some((f) => Boolean(f.isDeliverable));
+
+      let grading: TaskGradingOutcome = {
+        status: usable ? 'ungraded' : 'graded',
+        score: usable ? null : 0,
+        reward: usable ? null : 0,
+        rewardScale: 1,
+        mode: usable ? 'ungraded' : 'no-deliverable',
+        detail: usable
+          ? 'Deliverable written; post-run grading requires HF_TOKEN.'
+          : 'No new or modified deliverable file was written to disk.',
+      };
+      if (hfToken) {
+        try {
+          grading = await gradeTaskDeliverables({
+            taskId: session.taskId,
+            hfToken,
+            taskToml: session.taskToml,
+            testEntries: session.testEntries,
+            workdir: session.workdir,
+            producedFiles,
+            finalMessage,
+            instruction: session.instruction,
+            apiKey: nimKey || undefined,
+          });
+        } catch (gradeErr) {
+          grading = {
+            status: usable ? 'ungraded' : 'graded',
+            score: usable ? null : 0,
+            reward: usable ? null : 0,
+            rewardScale: 1,
+            mode: 'grader-error',
+            detail: gradeErr instanceof Error ? gradeErr.message : 'Post-run grading failed.',
+          };
+        }
+      }
 
       const harnessHash = crypto
         .createHash('sha256')
@@ -1531,11 +2158,14 @@ async function runApp() {
       res.json({
         ok: true,
         taskId: session.taskId,
+        grading,
         manifestPreview: {
           task_id: session.taskId,
           model_api: `openai-compatible/${modelName}`,
           harness_sha256_prefix: harnessHash,
-          usable: producedFiles.some((f) => Boolean(f.isDeliverable)),
+          usable,
+          score: grading.score,
+          grading_status: grading.status,
           generated_at: new Date().toISOString(),
         },
         files: producedFiles,

@@ -124,6 +124,8 @@ export interface DevTaskRecord {
   checksum?: string;
   status: DevTaskStatus;
   score: number | null;
+  gradingStatus?: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+  gradingDetail?: string;
   tokensUsed: number | null;
   runtimeSec: number | null;
   deliverableCount: number;

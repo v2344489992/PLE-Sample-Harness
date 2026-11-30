@@ -1,9 +1,25 @@
 import { DevTaskRecord } from '../types/ple';
 
 interface ParsedManifest {
-  tasks?: Record<string, Record<string, unknown>>;
-  results?: Record<string, Record<string, unknown>>;
+  tasks?: Record<string, Record<string, unknown>> | Array<Record<string, unknown>>;
+  results?: Record<string, Record<string, unknown>> | Array<Record<string, unknown>>;
   [key: string]: unknown;
+}
+
+function normalizeTaskMap(
+  raw: Record<string, Record<string, unknown>> | Array<Record<string, unknown>> | undefined
+): Record<string, Record<string, unknown>> {
+  if (!raw) return {};
+  if (Array.isArray(raw)) {
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const item of raw) {
+      if (item && typeof item === 'object' && typeof item.id === 'string' && item.id) {
+        out[item.id] = item;
+      }
+    }
+    return out;
+  }
+  return raw;
 }
 
 export function inferDomain(taskId: string): DevTaskRecord['domain'] {
@@ -31,6 +47,7 @@ export async function parseImportedArtifactsFiles(
   }
 
   let manifest: ParsedManifest | null = null;
+  let resultsReport: ParsedManifest | null = null;
   const perTaskFinalMessages = new Map<string, string>();
   const perTaskFileCounts = new Map<string, number>();
 
@@ -38,13 +55,22 @@ export async function parseImportedArtifactsFiles(
   for (const file of files) {
     const rel = (file.webkitRelativePath || file.name).replace(/\\/g, '/');
     const parts = rel.split('/').filter(Boolean);
+    const filename = parts[parts.length - 1];
 
-    // Detect manifest.json at root or artifacts/manifest.json
-    if (parts[parts.length - 1] === 'manifest.json') {
+    // Detect manifest.json or eval/run.py results.json / export.json
+    if (filename === 'manifest.json') {
       try {
         manifest = JSON.parse(await file.text()) as ParsedManifest;
       } catch {
         // ignore malformed manifest
+      }
+      continue;
+    }
+    if (filename === 'results.json' || filename === 'export.json') {
+      try {
+        resultsReport = JSON.parse(await file.text()) as ParsedManifest;
+      } catch {
+        // ignore malformed results
       }
       continue;
     }
@@ -65,14 +91,12 @@ export async function parseImportedArtifactsFiles(
     }
   }
 
-  // Merge manifest entries if available
-  const manifestTasks = (manifest?.tasks || manifest?.results || {}) as Record<
-    string,
-    Record<string, unknown>
-  >;
+  const manifestTasks = normalizeTaskMap(manifest?.tasks || manifest?.results);
+  const resultsTasks = normalizeTaskMap(resultsReport?.tasks || resultsReport?.results);
 
   const allIds = new Set<string>([
     ...Object.keys(manifestTasks),
+    ...Object.keys(resultsTasks),
     ...perTaskFinalMessages.keys(),
     ...perTaskFileCounts.keys(),
   ]);
@@ -81,24 +105,31 @@ export async function parseImportedArtifactsFiles(
   let usableCount = 0;
 
   for (const taskId of allIds) {
-    const meta = manifestTasks[taskId] || {};
+    const meta = { ...(manifestTasks[taskId] || {}), ...(resultsTasks[taskId] || {}) };
     const existing = byId.get(taskId);
     const deliverableCount =
       typeof meta.deliverable_count === 'number'
         ? meta.deliverable_count
-        : perTaskFileCounts.get(taskId) || 0;
+        : perTaskFileCounts.get(taskId) ||
+          (meta.files && typeof meta.files === 'object' ? Object.keys(meta.files as Record<string, unknown>).length : 0);
     const finalMsg =
       perTaskFinalMessages.get(taskId) ||
       (typeof meta.final_message === 'string' ? meta.final_message.slice(0, 320) : existing?.finalMessagePreview || '');
 
     const rawStatus = String(meta.status || '').toLowerCase();
     const score = typeof meta.score === 'number' ? meta.score : existing?.score ?? null;
-    const tokensUsed =
-      typeof meta.tokens === 'number'
-        ? meta.tokens
-        : typeof meta.total_tokens === 'number'
-        ? meta.total_tokens
-        : existing?.tokensUsed ?? null;
+
+    let tokensUsed: number | null = existing?.tokensUsed ?? null;
+    if (typeof meta.tokens === 'number') {
+      tokensUsed = meta.tokens;
+    } else if (typeof meta.total_tokens === 'number') {
+      tokensUsed = meta.total_tokens;
+    } else if (meta.tokens && typeof meta.tokens === 'object') {
+      const tokObj = meta.tokens as Record<string, unknown>;
+      const sum = Number(tokObj.input || 0) + Number(tokObj.output || 0) + Number(tokObj.cache || 0);
+      if (sum > 0) tokensUsed = sum;
+    }
+
     const runtimeSec =
       typeof meta.runtime_sec === 'number'
         ? meta.runtime_sec
@@ -107,9 +138,16 @@ export async function parseImportedArtifactsFiles(
         : existing?.runtimeSec ?? null;
 
     let status: DevTaskRecord['status'] = 'missing';
-    if (rawStatus === 'refused' || rawStatus === 'failed' || rawStatus === 'error') {
+    if (rawStatus === 'refused' || rawStatus === 'failed' || rawStatus === 'error' || rawStatus === 'grader failed') {
       status = 'failed';
-    } else if (rawStatus === 'usable' || rawStatus === 'passed' || deliverableCount > 0 || finalMsg.length > 0) {
+    } else if (
+      rawStatus === 'usable' ||
+      rawStatus === 'passed' ||
+      rawStatus === 'ok' ||
+      deliverableCount > 0 ||
+      finalMsg.length > 0 ||
+      Boolean(meta.measured)
+    ) {
       status = 'usable';
     }
 
@@ -123,6 +161,11 @@ export async function parseImportedArtifactsFiles(
       checksum: existing?.checksum,
       status,
       score,
+      gradingStatus: score !== null ? 'graded' : existing?.gradingStatus,
+      gradingDetail:
+        resultsTasks[taskId] && score !== null
+          ? `Imported from PLE results.json (${rawStatus || 'measured'}).`
+          : existing?.gradingDetail,
       tokensUsed,
       runtimeSec,
       deliverableCount,
@@ -136,6 +179,6 @@ export async function parseImportedArtifactsFiles(
     updatedTasks: Array.from(byId.values()),
     matchedCount,
     usableCount,
-    manifestDetected: Boolean(manifest),
+    manifestDetected: Boolean(manifest || resultsReport),
   };
 }

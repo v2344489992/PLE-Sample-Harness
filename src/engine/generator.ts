@@ -994,7 +994,7 @@ class LLMClient:
 }
 
 function buildLlmRetryPy(c: SubmissionConfig): string {
-  return `"""Exponential backoff retry helper for 429 and 5xx responses (never retries 400s)."""
+  return `"""Exponential backoff retry helper with Retry-After support for 429/5xx (never retries 400s)."""
 
 import asyncio
 import random
@@ -1005,16 +1005,27 @@ import httpx
 T = TypeVar("T")
 
 
+def _parse_retry_after(resp: httpx.Response) -> float:
+    raw = (resp.headers.get("retry-after") or "").strip()
+    if raw:
+        try:
+            return min(90.0, max(1.0, float(raw)))
+        except ValueError:
+            pass
+    return 0.0
+
+
 async def with_retry(
     fn: Callable[[], Awaitable[T]],
     max_attempts: int = ${c.retryMaxAttempts},
-    base_delay_sec: float = 1.5,
+    base_delay_sec: float = 2.0,
     cancelled_event: asyncio.Event | None = None,
 ) -> T:
     last_exc: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         if cancelled_event and cancelled_event.is_set():
             raise asyncio.CancelledError("Cancelled during retry backoff")
+        retry_after_sec = 0.0
         try:
             return await fn()
         except httpx.HTTPStatusError as exc:
@@ -1022,14 +1033,15 @@ async def with_retry(
             # Do not retry client errors such as 400 Bad Request
             if 400 <= status < 500 and status != 429:
                 raise
+            retry_after_sec = _parse_retry_after(exc.response)
             last_exc = exc
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             last_exc = exc
 
         if attempt == max_attempts:
             break
-        jitter = random.uniform(0.0, 0.5)
-        delay = min(45.0, base_delay_sec * (2 ** (attempt - 1)) + jitter)
+        jitter = random.uniform(0.0, 0.75)
+        delay = max(retry_after_sec, min(60.0, base_delay_sec * (2 ** (attempt - 1)) + jitter))
         await asyncio.sleep(delay)
 
     assert last_exc is not None
