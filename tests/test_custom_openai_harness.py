@@ -87,13 +87,33 @@ def test_files_and_syntax() -> None:
   assert "Apache License" in license_text, "LICENSE must be Apache-2.0 or MIT"
 
   serve_text = (HARNESS_DIR / "serve.py").read_text(encoding="utf-8")
-  for feature in ("inspect_artifact", "pin_state", "_verify_deliverables_gate", "active_effort"):
+  for feature in (
+      "inspect_artifact",
+      "pin_state",
+      "_verify_deliverables_gate",
+      "active_effort",
+      "spill_output",
+      "finalize_deliverables",
+      "normalize_error_signature",
+      "SNAPSHOT_HELPER_PY",
+      "RENDER_VIEW_HELPER_PY",
+  ):
     assert feature in serve_text, f"serve.py missing PLE upgrade: {feature}"
 
-  # Ensure taskbridge.py preserves upstream custom-openai Protocol v1 parity
-  assert (HARNESS_DIR / "taskbridge.py").read_text(encoding="utf-8") == (
-      UPSTREAM_DIR / "taskbridge.py"
-  ).read_text(encoding="utf-8"), "taskbridge.py diverges from ple/sample_submissions/custom-openai/taskbridge.py"
+  tb_text = (HARNESS_DIR / "taskbridge.py").read_text(encoding="utf-8")
+  upstream_tb_text = (UPSTREAM_DIR / "taskbridge.py").read_text(encoding="utf-8")
+  for symbol in (
+      "class Session",
+      "class Relay",
+      "class MCPClient",
+      "def mcp_allows",
+      "async def _session",
+      '"type": "done"',
+      '== "cancel"',
+  ):
+    assert symbol in upstream_tb_text and symbol in tb_text, f"taskbridge.py lost upstream Protocol v1 symbol: {symbol}"
+  for fin_symbol in ("register_finalizer", "_is_valid_deliverable_file", "verify_and_restore_local", "_run_finalizer"):
+    assert fin_symbol in tb_text, f"taskbridge.py missing deterministic finalizer symbol: {fin_symbol}"
 
 
 def _parse_simple_yaml(text: str) -> dict[str, object]:
@@ -503,6 +523,7 @@ async def _run_agent_cases(tb, serve_mod) -> None:
       turn_idx = 0
       seen_efforts = []
       seen_verify_prompts = []
+      sys_prompt_snapshots = []
 
       async def fake_create(**kwargs):
         nonlocal turn_idx
@@ -510,6 +531,8 @@ async def _run_agent_cases(tb, serve_mod) -> None:
           raise serve_mod.openai.APIStatusError("unsupported parameter: max_completion_tokens", 400)
         seen_efforts.append(kwargs.get("reasoning_effort"))
         msgs = kwargs.get("messages") or []
+        if msgs:
+          sys_prompt_snapshots.append(msgs[0].get("content"))
         if msgs and msgs[-1].get("role") == "user" and "Independent Verification Gate" in str(msgs[-1].get("content", "")):
           seen_verify_prompts.append(msgs[-1]["content"])
         turn_idx += 1
@@ -526,8 +549,12 @@ async def _run_agent_cases(tb, serve_mod) -> None:
             yield _make_chunk(tool_calls=[
                 _tc_delta(0, "c0", "pin_state", json.dumps({
                     "objective": "Produce output/report.md",
+                    "task_type": "structural",
                     "units_and_codes": "SI kN*m, AISC 360-22",
                     "deliverables": "output/report.md",
+                    "precedence": "Rev B supersedes Rev A",
+                    "facts_register": json.dumps({"span_m": 12.5}),
+                    "checklist": json.dumps([{"id": "c1", "hard": True}]),
                 })),
                 _tc_delta(1, "c1", "bash", json.dumps({"command": "python3 -c 'print(6*7)'"})),
                 _tc_delta(2, "c2", "write_file", json.dumps({"path": "output/report.md", "content": "Answer: TBD\nTBD line\n"})),
@@ -569,6 +596,10 @@ async def _run_agent_cases(tb, serve_mod) -> None:
       assert seen_efforts[0] == "medium" and seen_efforts[1] == "high" and seen_efforts[-1] == "high", f"Unexpected effort routing: {seen_efforts}"
       assert len(seen_verify_prompts) == 1 and "output/report.md" in seen_verify_prompts[0] and "[regular]" in seen_verify_prompts[0]
       assert "AISC 360-22" in agent.messages[1]["content"]
+      assert len(set(sys_prompt_snapshots)) == 1, "Byte-0 SYSTEM prompt must remain invariant after pin_state"
+      assert (workdir / ".ple_state" / "precedence.md").is_file() and "Rev B supersedes" in (workdir / ".ple_state" / "precedence.md").read_text(encoding="utf-8")
+      assert (workdir / ".ple_state" / "facts_register.json").is_file() and "12.5" in (workdir / ".ple_state" / "facts_register.json").read_text(encoding="utf-8")
+      assert (workdir / ".ple_state" / "manifest.json").is_file() and "output/report.md" in (workdir / ".ple_state" / "manifest.json").read_text(encoding="utf-8")
       usage_frames = [f for f in ws.sent_frames if f.get("type") == "usage"]
       done_frames = [f for f in ws.sent_frames if f.get("type") == "done"]
       assert len(usage_frames) >= 5
@@ -649,12 +680,78 @@ async def _run_agent_cases(tb, serve_mod) -> None:
       assert agent.drop_effort("Unsupported reasoning_effort: high") is True
       assert agent.effort == {}
 
-      # Verify _verify_deliverables_gate flags symlinks
+      # Verify _verify_deliverables_gate flags symlinks, XML formula errors (#REF!), and verify.py failures, then snapshots
       (workdir / "real.txt").write_text("ok", encoding="utf-8")
       os.symlink("real.txt", workdir / "bad_link.txt")
       agent.written_paths = ["bad_link.txt"]
       gate_out = await agent._verify_deliverables_gate()
-      assert "[SYMLINK]" in gate_out and "bad_link.txt" in gate_out
+      assert "[SYMLINK]" in gate_out and "bad_link.txt" in gate_out and not agent._last_gate_passed
+
+      # Clean symlink and test Excel formula error (#REF!) detection
+      os.unlink(workdir / "bad_link.txt")
+      bad_xlsx = workdir / "output" / "calc.xlsx"
+      bad_xlsx.parent.mkdir(parents=True, exist_ok=True)
+      with zipfile.ZipFile(bad_xlsx, "w") as zf:
+        zf.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Calc" sheetId="1"/></sheets></workbook>')
+        zf.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="e"><v>#REF!</v></c></row></sheetData></worksheet>')
+      agent.written_paths = ["output/calc.xlsx"]
+      agent.manifest_deliverables = ["output/calc.xlsx"]
+      await agent._sync_manifest()
+      gate_xlsx_err = await agent._verify_deliverables_gate()
+      assert "#REF!" in gate_xlsx_err and not agent._last_gate_passed
+
+      # Fix calc.xlsx and add passing .ple_state/verify.py -> GATE_PASS=true and promotes best_feasible snapshot
+      with zipfile.ZipFile(bad_xlsx, "w") as zf:
+        zf.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Calc" sheetId="1"/></sheets></workbook>')
+        zf.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42.0</v></c></row></sheetData></worksheet>')
+      (workdir / ".ple_state").mkdir(exist_ok=True)
+      (workdir / ".ple_state" / "ple_snap.py").write_text(serve_mod.SNAPSHOT_HELPER_PY, encoding="utf-8")
+      (workdir / ".ple_state" / "verify.py").write_text("import os; assert os.path.isfile('output/calc.xlsx')\n", encoding="utf-8")
+      gate_ok = await agent._verify_deliverables_gate()
+      assert agent._last_gate_passed and "VERIFY_PY: pass" in gate_ok
+      snap_copy = workdir / ".ple_snapshots" / "best_feasible" / "output" / "calc.xlsx"
+      assert snap_copy.is_file() and snap_copy.stat().st_size > 0
+
+      # Corrupt/delete deliverable and verify Deterministic Finalizer restores from best_feasible snapshot
+      bad_xlsx.unlink()
+      restore_note = tb.verify_and_restore_local(str(workdir))
+      assert "output/calc.xlsx<-best_feasible" in restore_note and bad_xlsx.is_file()
+
+      # Test zero-loss spill_output on >30k char output
+      big_out = "LINE_START\n" + ("X" * 35_000) + "\nLINE_END"
+      spilled = await agent.spill_output(big_out, "big_calc")
+      assert "saved to " in spilled and "350" in spilled
+      spilled_path_match = re.search(r"saved to ([^\s—]+)", spilled)
+      assert spilled_path_match
+      spilled_file = Path(spilled_path_match.group(1))
+      if not spilled_file.is_absolute():
+        spilled_file = workdir / spilled_file
+      assert spilled_file.is_file() and spilled_file.read_text(encoding="utf-8") == big_out
+
+      # Test multimodal image attachment, response_input conversion, and 4-turn image pruning
+      png_1x1 = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+      (workdir / "preview.png").write_bytes(png_1x1)
+      (workdir / ".ple_state" / "render_view.py").write_text(serve_mod.RENDER_VIEW_HELPER_PY, encoding="utf-8")
+      await agent.run_tool("inspect_artifact", {"path": "preview.png", "render_visual": True})
+      assert len(agent.pending_images) == 1 and agent.pending_images[0][1].startswith("data:image/png;base64,")
+      img_msg = {
+          "role": "user",
+          "content": [
+              {"type": "text", "text": "Visual inspection"},
+              {"type": "image_url", "image_url": {"url": agent.pending_images[0][1]}},
+          ],
+      }
+      resp_items = serve_mod.response_input([img_msg])
+      assert resp_items[0]["content"][1]["type"] == "input_image"
+      # Put old image before >4 assistant turns and verify compact() prunes it
+      agent.messages = [
+          {"role": "system", "content": "sys"},
+          {"role": "user", "content": "instr"},
+          img_msg,
+      ] + [{"role": "assistant", "content": f"turn {k}"} for k in range(serve_mod.IMAGE_PRUNE_TURNS + 2)]
+      agent.prompt_tokens = 200_000
+      assert await agent.compact(force=True) is True
+      assert agent.messages[2]["content"][1]["type"] == "text" and "pruned" in agent.messages[2]["content"][1]["text"]
 
       ws.close_stream()
       await reader
@@ -662,9 +759,14 @@ async def _run_agent_cases(tb, serve_mod) -> None:
     srv2.shutdown()
     srv2.server_close()
 
-  # Case 3: Cancel signal interrupts in-flight session cleanly
+  # Case 3: Cancel signal interrupts in-flight session cleanly & Deterministic Finalizer restores snapshot
   with tempfile.TemporaryDirectory(prefix="ple-custom-openai-cancel-") as tmp:
     workdir = Path(tmp)
+    (workdir / ".ple_state").mkdir(exist_ok=True)
+    (workdir / ".ple_snapshots" / "best_valid" / "output").mkdir(parents=True, exist_ok=True)
+    (workdir / ".ple_state" / "manifest.json").write_text(json.dumps({"deliverables": ["output/final.txt"]}), encoding="utf-8")
+    (workdir / ".ple_snapshots" / "best_valid" / "output" / "final.txt").write_text("snapshot-saved", encoding="utf-8")
+
     ws = _MockWebSocket(workdir, [])
     session = tb.Session(ws, {
         "type": "task",
@@ -690,8 +792,69 @@ async def _run_agent_cases(tb, serve_mod) -> None:
     except tb.Cancelled:
       pass
     assert session.cancelled.is_set()
+    fin_note = await tb._run_finalizer(session, timeout=1.5)
+    assert "output/final.txt<-best_valid" in fin_note
+    assert (workdir / "output" / "final.txt").read_text(encoding="utf-8") == "snapshot-saved"
     ws.close_stream()
     await reader
+
+  # Case 4: Truncated Tool-Call Guard & Repeat-Failure Stagnation Guard in Agent.run()
+  with tempfile.TemporaryDirectory(prefix="ple-custom-openai-guards-") as tmp:
+    workdir = Path(tmp)
+    ws = _MockWebSocket(workdir, [])
+    session = tb.Session(ws, {
+        "type": "task",
+        "protocol": 1,
+        "session": "test-guards",
+        "instruction": "Write output/ok.txt cleanly.",
+        "workdir": str(workdir),
+        "limits": {"agent_timeout_sec": 600},
+        "mcp_servers": [],
+    })
+    reader = asyncio.create_task(session._read())
+
+    g_turn = 0
+    seen_msgs_for_turn5: list[dict] = []
+
+    async def fake_guard_create(**kwargs):
+      nonlocal g_turn
+      g_turn += 1
+      t = g_turn
+      usage = types.SimpleNamespace(prompt_tokens=100, completion_tokens=20, prompt_tokens_details=None)
+      if t == 5:
+        seen_msgs_for_turn5.extend(kwargs.get("messages") or [])
+
+      async def gen():
+        if t == 1:
+          # Simulated output truncation mid-tool-call JSON
+          yield _make_chunk(tool_calls=[_tc_delta(0, "g1", "write_file", '{"path":"output/ok.txt","content":"abc')])
+          yield _make_chunk(finish_reason="length", usage=usage)
+        elif t in (2, 3, 4):
+          # 3 identical failing edit_file calls trigger repeat-failure guard
+          yield _make_chunk(tool_calls=[_tc_delta(0, f"g{t}", "edit_file", json.dumps({"path": "missing.txt", "old_text": "x", "new_text": "y"}))])
+          yield _make_chunk(finish_reason="tool_calls", usage=usage)
+        elif t == 5:
+          yield _make_chunk(tool_calls=[_tc_delta(0, "g5", "write_file", json.dumps({"path": "output/ok.txt", "content": "valid"}))])
+          yield _make_chunk(finish_reason="tool_calls", usage=usage)
+        else:
+          yield _make_chunk(content="Done output/ok.txt.")
+          yield _make_chunk(finish_reason="stop", usage=usage)
+
+      return gen()
+
+    serve_mod.client.chat.completions.create = fake_guard_create
+    try:
+      agent = serve_mod.Agent(session)
+      ans = await agent.run()
+    finally:
+      ws.close_stream()
+      await reader
+
+    assert "Done output/ok.txt." in ans
+    all_text = json.dumps(seen_msgs_for_turn5)
+    assert "Truncated Tool-Call Guard" in all_text
+    assert "Repeat-failure guard" in all_text
+    assert (workdir / "output" / "ok.txt").read_text(encoding="utf-8") == "valid"
 
 
 def main() -> None:

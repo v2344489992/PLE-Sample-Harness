@@ -314,6 +314,12 @@ async function classifyFailureWithModel(params: {
 const TOOL_RESULT_CHARS = 30_000;
 const KEEP_RECENT_RESULTS = 12;
 const COMPACT_CHAR_THRESHOLD = 360_000;
+const IMAGE_PRUNE_TURNS = 4;
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_REPEAT_FAILURES = 3;
+const MAX_STAGNATION_TURNS = 8;
+const MAX_GATE_RETRIES = 3;
+const INTERNAL_PREFIXES = ['.ple_state/', '.ple_snapshots/', 'ple_tool_outputs/'];
 const CONTEXT_FULL_RE =
   /context.?(length|window|size|limit)|maximum context|too many tokens|prompt is too long|maximum prompt length|(input|prompt|request|messages?)\b[^.]{0,40}(too long|exceed)|exceed[^.]{0,40}(token|context)/i;
 
@@ -325,6 +331,63 @@ function clipToolOutput(text: string, limit: number = TOOL_RESULT_CHARS): string
   return text.slice(0, head) + marker + (tail ? text.slice(-tail) : '');
 }
 
+function spillSandboxOutput(
+  workdir: string,
+  text: string,
+  label: string,
+  seqRef: { current: number }
+): string {
+  if (text.length <= TOOL_RESULT_CHARS) return text;
+  seqRef.current += 1;
+  const safeLabel =
+    label.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48) || 'tool';
+  const fname = `${String(seqRef.current).padStart(4, '0')}_${safeLabel}.txt`;
+  const relPath = `.ple_state/tool_outputs/${fname}`;
+  try {
+    const dest = resolveConfinedPath(workdir, relPath);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, text, 'utf8');
+    const lineCount = text.split('\n').length;
+    return `[Full output (${text.length} chars, ${lineCount} lines) saved to ${relPath} — inspect slices via read_file/bash if needed]\n${clipToolOutput(
+      text,
+      TOOL_RESULT_CHARS
+    )}`;
+  } catch {
+    return clipToolOutput(text, TOOL_RESULT_CHARS);
+  }
+}
+
+function normalizeErrorSignature(toolName: string, args: Record<string, unknown>, output: string): string | null {
+  const trimmed = (output || '').trim();
+  let isErr = /^error:/i.test(trimmed) || /^tool error:/i.test(trimmed);
+  if (!isErr && (toolName === 'bash' || toolName === 'run_python')) {
+    const m = trimmed.match(/^exit(?:\s+code)?\s+(-?\d+|TIMED_OUT)/i);
+    if (m && m[1] !== '0') isErr = true;
+  }
+  if (!isErr) return null;
+  const normArgs = JSON.stringify(args).slice(0, 300);
+  const firstLines = trimmed
+    .split('\n')
+    .slice(0, 4)
+    .map((l) => l.trim())
+    .join(' ')
+    .replace(/\b\d+\b/g, '#')
+    .slice(0, 180);
+  return crypto.createHash('sha256').update(`${toolName}|${normArgs}|${firstLines}`).digest('hex').slice(0, 16);
+}
+
+function extractCandidateDeliverables(instruction: string): string[] {
+  const re =
+    /(?<![\w:/])(?:\/app\/)?([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.(?:xlsx|xlsm|xls|docx|pdf|json|csv|tsv|md|txt|py|dxf|ifc|step|stp|stl|zip|yaml|yml|html|png))(?![\w.])/g;
+  const found: string[] = [];
+  for (const m of (instruction || '').matchAll(re)) {
+    const rel = m[1].replace(/^\/+/, '');
+    if (INTERNAL_PREFIXES.some((p) => rel.startsWith(p))) continue;
+    if (!found.includes(rel)) found.push(rel);
+  }
+  return found.slice(0, 24);
+}
+
 function stripThinkBlocks(text: string): string {
   return text
     .replace(/<think>[\s\S]*?<\/think>/g, '')
@@ -333,12 +396,33 @@ function stripThinkBlocks(text: string): string {
 }
 
 function compactOldToolResults(messages: Array<Record<string, unknown>>, force: boolean = false): number {
+  const assistantIndices: number[] = [];
   const toolIndices: number[] = [];
-  for (let i = 0; i < messages.length; i++) {
+  for (let i = 2; i < messages.length; i++) {
+    if (messages[i]?.role === 'assistant') assistantIndices.push(i);
     if (messages[i]?.role === 'tool') toolIndices.push(i);
   }
-  const target = force ? toolIndices : toolIndices.slice(0, Math.max(0, toolIndices.length - KEEP_RECENT_RESULTS));
+  const imageCutoff =
+    assistantIndices.length > IMAGE_PRUNE_TURNS
+      ? assistantIndices[assistantIndices.length - IMAGE_PRUNE_TURNS]
+      : 2;
   let cuts = 0;
+  for (let i = 2; i < Math.min(imageCutoff, messages.length); i++) {
+    const m = messages[i];
+    if (m?.role === 'user' && Array.isArray(m.content)) {
+      let changed = false;
+      const nextParts = (m.content as Array<Record<string, unknown>>).map((part) => {
+        if (part && part.type === 'image_url') {
+          changed = true;
+          cuts++;
+          return { type: 'text', text: '[prior rendered image pruned to save context]' };
+        }
+        return part;
+      });
+      if (changed) m.content = nextParts;
+    }
+  }
+  const target = force ? toolIndices : toolIndices.slice(0, Math.max(0, toolIndices.length - KEEP_RECENT_RESULTS));
   for (const idx of target) {
     const content = String(messages[idx]?.content ?? '');
     if (content.length > 600) {
@@ -413,6 +497,47 @@ const TOOL_DEFINITIONS = [
           replace_all: { type: 'boolean' },
         },
         required: ['path', 'old_text', 'new_text'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'inspect_artifact',
+      description:
+        'Summarize structured engineering artifacts (.xlsx, .xlsm, .docx, .dxf, .ifc, .pdf, .csv, .json, .zip, or images). Set render_visual=true to attach a PNG preview for multimodal inspection.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          max_pages: { type: 'integer', description: 'Max PDF pages (default 10)' },
+          max_rows: { type: 'integer', description: 'Max rows per sheet/CSV (default 25)' },
+          render_visual: { type: 'boolean', description: 'Render image/PDF/DXF to PNG and attach as visual observation' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'pin_state',
+      description:
+        'Pin governing requirements, task_type, units/codes, parameters, deliverable paths, precedence, facts_register, and checklist into .ple_state/ so they persist across compaction.',
+      parameters: {
+        type: 'object',
+        properties: {
+          objective: { type: 'string' },
+          task_type: { type: 'string' },
+          units_and_codes: { type: 'string' },
+          parameters: { type: 'string' },
+          deliverables: { type: 'string' },
+          decisions: { type: 'string' },
+          precedence: { type: 'string' },
+          facts_register: { type: 'string' },
+          checklist: { type: 'string' },
+        },
+        required: [],
       },
     },
   },
@@ -1035,15 +1160,23 @@ function isBinaryBuffer(buf: Buffer, filePath: string): boolean {
   return sample.includes(0);
 }
 
+function isInternalHarnessPath(relPath: string): boolean {
+  return INTERNAL_PREFIXES.some((pfx) => relPath === pfx.slice(0, -1) || relPath.startsWith(pfx));
+}
+
 function snapshotDirectory(baseDir: string): Map<string, string> {
   const snaps = new Map<string, string>();
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.ple_state' || entry.name === '.ple_snapshots' || entry.name === 'ple_tool_outputs') {
+        continue;
+      }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full);
       } else if (entry.isFile()) {
         const rel = path.relative(baseDir, full).replace(/\\/g, '/');
+        if (isInternalHarnessPath(rel)) continue;
         const raw = fs.readFileSync(full);
         snaps.set(rel, crypto.createHash('sha256').update(raw).digest('hex'));
       }
@@ -1060,7 +1193,7 @@ function isNewOrModifiedDeliverable(
   initialSnapshots?: Map<string, string>,
   scratchScripts?: Set<string>
 ): boolean {
-  if (relPath === '.keep' || relPath.endsWith('/.keep') || size === 0) {
+  if (isInternalHarnessPath(relPath) || relPath === '.keep' || relPath.endsWith('/.keep') || size === 0) {
     return false;
   }
   const inDeliverableDir =
@@ -1088,11 +1221,15 @@ function collectFilesRecursive(
   scratchScripts?: Set<string>
 ) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    if (entry.name === '.ple_state' || entry.name === '.ple_snapshots' || entry.name === 'ple_tool_outputs') {
+      continue;
+    }
     const full = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
       collectFilesRecursive(baseDir, full, out, initialSnapshots, scratchScripts);
     } else if (entry.isFile()) {
       const rel = path.relative(baseDir, full).replace(/\\/g, '/');
+      if (isInternalHarnessPath(rel)) continue;
       const raw = fs.readFileSync(full);
       const hash = crypto.createHash('sha256').update(raw).digest('hex');
       const isDeliv = isNewOrModifiedDeliverable(rel, raw.byteLength, hash, initialSnapshots, scratchScripts);
@@ -1112,8 +1249,35 @@ async function executeSandboxTool(
   workdir: string,
   fnName: string,
   args: Record<string, unknown>,
-  scratchScripts?: Set<string>
+  scratchScripts?: Set<string>,
+  opts?: {
+    spillSeqRef?: { current: number };
+    onPinState?: (updates: Record<string, string>) => void;
+    onImageRendered?: (label: string, dataUrl: string) => void;
+  }
 ): Promise<string> {
+  const spillSeqRef = opts?.spillSeqRef || { current: 0 };
+  const formatOut = (raw: string, label: string) => spillSandboxOutput(workdir, raw, label, spillSeqRef);
+
+  const attachVisualIfFound = (text: string) => {
+    for (const m of text.matchAll(/\[IMAGE_ARTIFACT:([^\]]+)\]/g)) {
+      const imgCandidate = m[1].trim();
+      try {
+        const absImg = imgCandidate.startsWith('/')
+          ? resolveConfinedPath(workdir, path.relative(workdir, imgCandidate))
+          : resolveConfinedPath(workdir, imgCandidate);
+        if (fs.existsSync(absImg) && fs.statSync(absImg).isFile()) {
+          const buf = fs.readFileSync(absImg);
+          if (buf.byteLength > 0 && buf.byteLength <= MAX_IMAGE_BYTES) {
+            opts?.onImageRendered?.(imgCandidate, `data:image/png;base64,${buf.toString('base64')}`);
+          }
+        }
+      } catch {
+        // ignore out-of-workdir image path
+      }
+    }
+  };
+
   try {
     if (typeof args._parseError === 'string' && args._parseError) {
       return `Tool error: ${args._parseError}. Keep tool arguments valid JSON; for large files/scripts, write via a concise Python script using bash.`;
@@ -1131,18 +1295,23 @@ async function executeSandboxTool(
           maxBuffer: 8 * 1024 * 1024,
           shell: false,
         });
-        return clipToolOutput(`exit 0\n${stdout}${stderr}`);
+        const combined = `exit 0\n${stdout}${stderr}`;
+        attachVisualIfFound(combined);
+        return formatOut(combined, 'bash');
       } catch (bashErr: unknown) {
         const e = bashErr as { code?: number | string; stdout?: string; stderr?: string; message?: string; killed?: boolean };
         const timedOut = Boolean(e.killed);
         const exitCode = timedOut ? 'TIMED_OUT' : String(e.code ?? 1);
-        return clipToolOutput(`exit ${exitCode}${timedOut ? ' (timed out)' : ''}\n${e.stdout || ''}${e.stderr || e.message || ''}`);
+        return formatOut(
+          `exit ${exitCode}${timedOut ? ' (timed out)' : ''}\n${e.stdout || ''}${e.stderr || e.message || ''}`,
+          'bash'
+        );
       }
     }
     if (fnName === 'list_files') {
       const listed: Array<{ path: string; size: number; content: string }> = [];
       collectFilesRecursive(workdir, workdir, listed);
-      return clipToolOutput(JSON.stringify(listed.map((f) => ({ path: f.path, size: f.size }))));
+      return formatOut(JSON.stringify(listed.map((f) => ({ path: f.path, size: f.size }))), 'list_files');
     }
     if (fnName === 'read_file') {
       const rel = String(args.path || '').trim();
@@ -1153,18 +1322,19 @@ async function executeSandboxTool(
       }
       const raw = fs.readFileSync(target);
       if (isBinaryBuffer(raw, rel)) {
-        return `Binary file (${raw.byteLength} bytes): ${rel}. Inspect/parse via python3 in bash using the Python 3.11 standard library (e.g. zipfile + xml.etree.ElementTree for .xlsx).`;
+        return `Binary file (${raw.byteLength} bytes): ${rel}. Call inspect_artifact(path=${rel}) or inspect via python3 in bash.`;
       }
       const text = raw.toString('utf8');
       const offset = Math.max(0, Number(args.offset) || 0);
       const limit = Math.min(Math.max(Number(args.limit) || TOOL_RESULT_CHARS, 500), 60000);
       const slice = text.slice(offset, offset + limit);
       if (offset + limit < text.length) {
-        return clipToolOutput(
-          `${slice}\n\n[Truncated at ${offset + slice.length}/${text.length} chars. Pass offset=${offset + slice.length} to read more.]`
+        return formatOut(
+          `${slice}\n\n[Truncated at ${offset + slice.length}/${text.length} chars. Pass offset=${offset + slice.length} to read more.]`,
+          'read_file'
         );
       }
-      return clipToolOutput(slice);
+      return formatOut(slice, 'read_file');
     }
     if (fnName === 'write_file') {
       const rel = String(args.path || '').trim();
@@ -1206,6 +1376,174 @@ async function executeSandboxTool(
       fs.writeFileSync(target, updated, 'utf8');
       return `replaced ${replaceAll ? count : 1} occurrence(s) in ${rel}`;
     }
+    if (fnName === 'pin_state') {
+      const fields = [
+        'objective',
+        'task_type',
+        'units_and_codes',
+        'parameters',
+        'deliverables',
+        'decisions',
+        'precedence',
+        'facts_register',
+        'checklist',
+      ];
+      const updates: Record<string, string> = {};
+      for (const k of fields) {
+        if (typeof args[k] === 'string' && String(args[k]).trim()) {
+          updates[k] = String(args[k]).trim();
+        }
+      }
+      const stateDir = resolveConfinedPath(workdir, '.ple_state');
+      fs.mkdirSync(stateDir, { recursive: true });
+      if (updates.precedence) {
+        fs.writeFileSync(resolveConfinedPath(workdir, '.ple_state/precedence.md'), updates.precedence + '\n', 'utf8');
+      }
+      if (updates.facts_register) {
+        fs.writeFileSync(
+          resolveConfinedPath(workdir, '.ple_state/facts_register.json'),
+          updates.facts_register + '\n',
+          'utf8'
+        );
+      }
+      if (updates.checklist) {
+        fs.writeFileSync(resolveConfinedPath(workdir, '.ple_state/checklist.json'), updates.checklist + '\n', 'utf8');
+      }
+      if (updates.deliverables) {
+        const list = updates.deliverables
+          .split(/[\n,;]+/)
+          .map((s) => s.trim().replace(/^\/app\//, '').replace(/^\/+/, ''))
+          .filter((s) => s && !isInternalHarnessPath(s));
+        const manifestFile = resolveConfinedPath(workdir, '.ple_state/manifest.json');
+        let existing: { deliverables?: string[]; instruction_candidates?: string[] } = {};
+        try {
+          if (fs.existsSync(manifestFile)) existing = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+        } catch {
+          existing = {};
+        }
+        const merged = Array.from(new Set([...(existing.deliverables || []), ...list]));
+        fs.writeFileSync(
+          manifestFile,
+          JSON.stringify({ ...existing, deliverables: merged }, null, 2),
+          'utf8'
+        );
+      }
+      opts?.onPinState?.(updates);
+      return `pinned engineering state updated (${Object.keys(updates).join(', ') || 'no non-empty fields'})`;
+    }
+    if (fnName === 'inspect_artifact') {
+      const rel = String(args.path || '').trim();
+      if (!rel) return 'ERROR: inspect_artifact requires a non-empty path.';
+      const target = resolveConfinedPath(workdir, rel);
+      if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+        return `ERROR: file not found (${rel})`;
+      }
+      const maxPages = Math.min(40, Math.max(1, Number(args.max_pages) || 10));
+      const maxRows = Math.min(100, Math.max(1, Number(args.max_rows) || 25));
+      const renderVisual = Boolean(args.render_visual);
+      const ext = path.extname(target).toLowerCase();
+
+      if (renderVisual) {
+        if (['.png', '.jpg', '.jpeg'].includes(ext)) {
+          const buf = fs.readFileSync(target);
+          if (buf.byteLength > 0 && buf.byteLength <= MAX_IMAGE_BYTES) {
+            const mime = ext === '.png' ? 'image/png' : 'image/jpeg';
+            opts?.onImageRendered?.(rel, `data:${mime};base64,${buf.toString('base64')}`);
+          }
+        } else if (fs.existsSync(resolveConfinedPath(workdir, '.ple_state/render_view.py'))) {
+          try {
+            const { stdout, stderr } = await execFileAsync(
+              'python3',
+              ['.ple_state/render_view.py', rel, '1'],
+              { cwd: workdir, timeout: 25000, maxBuffer: 2 * 1024 * 1024, shell: false }
+            );
+            attachVisualIfFound(`${stdout}\n${stderr}`);
+          } catch {
+            // visual render fallback is optional
+          }
+        }
+      }
+
+      const pyInspect = `
+import csv, io, json, os, re, sys, zipfile, xml.etree.ElementTree as ET
+p, max_pages, max_rows = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+ext = os.path.splitext(p)[1].lower()
+data = open(p, 'rb').read()
+if ext in ('.xlsx', '.xlsm'):
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        shared = []
+        if 'xl/sharedStrings.xml' in zf.namelist():
+            r = ET.fromstring(zf.read('xl/sharedStrings.xml'))
+            shared = [''.join(t.text or '' for t in si.iter() if t.tag.endswith('}t')) for si in r if si.tag.endswith('}si')]
+        sheets = [n for n in sorted(zf.namelist()) if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]
+        out = [f'XLSX {p} ({len(data)} bytes, {len(sheets)} sheet(s)):']
+        for sp in sheets[:12]:
+            sr = ET.fromstring(zf.read(sp))
+            out.append(f'\\n=== {sp} ===')
+            rc = 0
+            for row in sr.iter():
+                if not row.tag.endswith('}row'): continue
+                rc += 1
+                if rc > max_rows: continue
+                cells = []
+                for c in row:
+                    if not c.tag.endswith('}c'): continue
+                    ref, ctype, val, f = c.attrib.get('r',''), c.attrib.get('t',''), '', ''
+                    for ch in c:
+                        if ch.tag.endswith('}f') and ch.text: f = '=' + ch.text
+                        elif ch.tag.endswith('}v') and ch.text is not None: val = ch.text
+                    if ctype == 's' and val.isdigit() and int(val) < len(shared): val = shared[int(val)]
+                    ren = f'{val} ({f})' if f else val
+                    if ren: cells.append(f'{ref}:{ren}')
+                if cells: out.append(' | '.join(cells))
+            out.append(f'[rows={rc}]')
+        print('\\n'.join(out))
+elif ext == '.docx':
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        root = ET.fromstring(zf.read('word/document.xml'))
+        paras = [''.join(t.text or '' for t in p_.iter() if t.tag.endswith('}t')).strip() for p_ in root.iter() if p_.tag.endswith('}p')]
+        paras = [x for x in paras if x]
+        print(f'DOCX {p} ({len(paras)} paragraphs):\\n' + '\\n'.join(paras[:max_rows*4]))
+elif ext == '.dxf':
+    lines = [l.strip() for l in data.decode('utf-8','replace').splitlines()]
+    ins = 'unknown'
+    texts = []
+    for i in range(0, len(lines)-3, 2):
+        if lines[i] == '9' and lines[i+1] == '$INSUNITS': ins = lines[i+3]
+        if lines[i] in ('1','304') and lines[i+1] and len(texts) < 60: texts.append(lines[i+1])
+    print(f'DXF {p}: $INSUNITS={ins}\\nTexts:\\n' + '\\n'.join('- '+t for t in texts))
+elif ext == '.ifc':
+    cnt = {}
+    for l in data.decode('utf-8','replace').splitlines():
+        m = re.match(r'#\\d+\\s*=\\s*(IFC[A-Z0-9_]+)\\(', l.strip())
+        if m: cnt[m.group(1)] = cnt.get(m.group(1), 0) + 1
+    print(f'IFC {p}: top entities={sorted(cnt.items(), key=lambda x:x[1], reverse=True)[:20]}')
+elif ext == '.pdf':
+    try:
+        from pypdf import PdfReader
+        r = PdfReader(p)
+        print(f'PDF {p}: pages={len(r.pages)}')
+        for i, pg in enumerate(r.pages[:max_pages], 1):
+            print(f'--- PAGE {i} ---\\n' + (pg.extract_text() or ''))
+    except Exception as e:
+        print(f'PDF inspect note: {e}')
+elif ext in ('.csv', '.tsv'):
+    rows = list(csv.reader(io.StringIO(data.decode('utf-8','replace')), delimiter='\\t' if ext=='.tsv' else ','))
+    print(f'Tabular {p}: {len(rows)} rows')
+    for idx, r in enumerate(rows[:max_rows+1]): print(f'r{idx}: ' + ' | '.join(r[:20]))
+elif ext == '.json':
+    obj = json.loads(data.decode('utf-8','replace'))
+    print(json.dumps(obj, indent=2)[:8000])
+else:
+    print(data[:16000].decode('utf-8', 'replace'))
+`;
+      const { stdout, stderr } = await execFileAsync(
+        'python3',
+        ['-c', pyInspect, rel, String(maxPages), String(maxRows)],
+        { cwd: workdir, timeout: 25000, maxBuffer: 4 * 1024 * 1024, shell: false }
+      );
+      return formatOut(`${stdout}${stderr}`.trim() || `(inspected ${rel})`, 'inspect_artifact');
+    }
     if (fnName === 'run_python') {
       const rawScript = String(args.script_name || 'solve.py').trim() || 'solve.py';
       const scriptRel = rawScript.replace(/[^a-zA-Z0-9._/-]/g, '_');
@@ -1225,11 +1563,11 @@ async function executeSandboxTool(
           maxBuffer: 8 * 1024 * 1024,
           shell: false,
         });
-        return clipToolOutput(`exit 0\n${stdout}${stderr}`);
+        return formatOut(`exit 0\n${stdout}${stderr}`, 'run_python');
       } catch (pyErr: unknown) {
         const e = pyErr as { code?: number | string; stdout?: string; stderr?: string; message?: string; killed?: boolean };
         const exitLabel = e.killed ? 'TIMED_OUT' : String(e.code ?? 1);
-        return clipToolOutput(`exit ${exitLabel}\n${e.stdout || ''}${e.stderr || e.message || ''}`);
+        return formatOut(`exit ${exitLabel}\n${e.stdout || ''}${e.stderr || e.message || ''}`, 'run_python');
       }
     }
     return `Unknown tool: ${fnName}`;
@@ -1518,6 +1856,232 @@ async function runApp() {
         .map((f) => `${f.relPath} (${f.size} B)`)
         .join(', ');
 
+      // Initialize .ple_state/, .ple_snapshots/, and probe Python/CLI engineering stack
+      const candidateDeliverables = extractCandidateDeliverables(effectiveInstruction);
+      const spillSeqRef = { current: 0 };
+      const pinnedState: Record<string, string> = {};
+      const errorCounts = new Map<string, number>();
+      let turnsSinceMutation = 0;
+      let gateRetries = 0;
+      let lastGatePassed = true;
+      const pendingImages: Array<{ label: string; dataUrl: string }> = [];
+      let capabilitySummary = '- Python stdlib (python3)';
+
+      try {
+        fs.mkdirSync(resolveConfinedPath(tempWorkdir, '.ple_state/tool_outputs'), { recursive: true });
+        fs.mkdirSync(resolveConfinedPath(tempWorkdir, '.ple_state/renders'), { recursive: true });
+        fs.mkdirSync(resolveConfinedPath(tempWorkdir, '.ple_snapshots/best_valid'), { recursive: true });
+        fs.mkdirSync(resolveConfinedPath(tempWorkdir, '.ple_snapshots/best_feasible'), { recursive: true });
+        fs.writeFileSync(
+          resolveConfinedPath(tempWorkdir, '.ple_state/manifest.json'),
+          JSON.stringify({ deliverables: [], instruction_candidates: candidateDeliverables }, null, 2),
+          'utf8'
+        );
+        fs.writeFileSync(
+          resolveConfinedPath(tempWorkdir, '.ple_state/precedence.md'),
+          '# Document Precedence & Superseding Revisions\n- TBD\n',
+          'utf8'
+        );
+        fs.writeFileSync(resolveConfinedPath(tempWorkdir, '.ple_state/facts_register.json'), '{}\n', 'utf8');
+        fs.writeFileSync(resolveConfinedPath(tempWorkdir, '.ple_state/checklist.json'), '[]\n', 'utf8');
+        const renderHelper = `import os, shutil, sys\nsrc = sys.argv[1]\nif os.path.isfile(src) and src.lower().endswith('.png'):\n  dst = os.path.join('.ple_state/renders', os.path.basename(src))\n  shutil.copyfile(src, dst)\n  print(f'[IMAGE_ARTIFACT:{dst}]')\n`;
+        fs.writeFileSync(resolveConfinedPath(tempWorkdir, '.ple_state/render_view.py'), renderHelper, 'utf8');
+
+        const { stdout: capOut } = await execFileAsync(
+          'python3',
+          [
+            '-c',
+            "import importlib, json, shutil; mods=['openpyxl','pandas','numpy','scipy','ortools','ezdxf','ifcopenshell','docx','pypdf','fitz','PIL','matplotlib']; bins=['libreoffice','soffice','pdftoppm','pdftotext','tesseract']; print(json.dumps({'libs':[m for m in mods if importlib.util.find_spec(m) is not None],'bins':[b for b in bins if shutil.which(b)]}))",
+          ],
+          { cwd: tempWorkdir, timeout: 10000, shell: false }
+        );
+        const caps = JSON.parse(capOut.trim() || '{}') as { libs?: string[]; bins?: string[] };
+        capabilitySummary = `- Python libs: ${(caps.libs || []).join(', ') || 'stdlib only'}\n- CLI utilities: ${
+          (caps.bins || []).join(', ') || 'none'
+        }`;
+      } catch {
+        // non-fatal probe fallback
+      }
+
+      const baseUserPrompt = `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files (${streamed.workspaceFiles.length}): ${seededPreviewList || 'none'}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state) and offline execution.\n${capabilitySummary}\nTask Instruction:\n${effectiveInstruction}\n\nHow to execute:\n- Phase 0 Triage: Inspect workspace files (inspect_artifact with render_visual=true for images/CAD/PDFs) and call pin_state early to store governing requirements, precedence, facts_register, and checklist in .ple_state/ (preserved across compaction).\n- Verification: Write calculations via Python in bash, create .ple_state/verify.py as a self-check, ensure zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), keep every deliverable as a regular non-symlink file, and finish with a concise summary naming each deliverable path.`;
+
+      const rebuildPinnedUserMessage = () => {
+        if (messages.length < 2) return;
+        const lines = Object.entries(pinnedState)
+          .filter(([, v]) => Boolean(v))
+          .map(([k, v]) => `- **${k}**: ${v}`);
+        messages[1].content =
+          lines.length > 0
+            ? `${baseUserPrompt}\n\n---\n## Pinned Engineering State (Preserved Across Compaction)\n${lines.join('\n')}`
+            : baseUserPrompt;
+      };
+
+      const isValidLocalDeliverable = (relPath: string): boolean => {
+        try {
+          const abs = resolveConfinedPath(tempWorkdir, relPath);
+          if (!fs.existsSync(abs)) return false;
+          const st = fs.lstatSync(abs);
+          if (!st.isFile() || st.isSymbolicLink() || st.size <= 0) return false;
+          const ext = path.extname(abs).toLowerCase();
+          if (ext === '.json') {
+            JSON.parse(fs.readFileSync(abs, 'utf8'));
+          } else if (ext === '.pdf') {
+            const head = fs.readFileSync(abs).subarray(0, 16).toString('utf8');
+            if (!head.startsWith('%PDF-')) return false;
+          }
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const getTrackedDeliverables = (): string[] => {
+        const current: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
+        collectFilesRecursive(tempWorkdir, tempWorkdir, current, initialSnapshots, scratchScripts);
+        const diskDelivs = current
+          .filter((f) => (standalone ? initialSnapshots.get(f.path) === undefined && f.size > 0 : Boolean(f.isDeliverable)))
+          .map((f) => f.path);
+        let manifestItems: string[] = [];
+        try {
+          const mf = resolveConfinedPath(tempWorkdir, '.ple_state/manifest.json');
+          if (fs.existsSync(mf)) {
+            const parsed = JSON.parse(fs.readFileSync(mf, 'utf8')) as { deliverables?: string[] };
+            if (Array.isArray(parsed.deliverables)) manifestItems = parsed.deliverables;
+          }
+        } catch {
+          // ignore
+        }
+        return Array.from(new Set([...diskDelivs, ...manifestItems])).filter((p) => p && !isInternalHarnessPath(p));
+      };
+
+      const saveSnapshot = (label: 'best_valid' | 'best_feasible') => {
+        for (const rel of getTrackedDeliverables()) {
+          if (!isValidLocalDeliverable(rel)) continue;
+          try {
+            const src = resolveConfinedPath(tempWorkdir, rel);
+            const dst = resolveConfinedPath(tempWorkdir, `.ple_snapshots/${label}/${rel}`);
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.copyFileSync(src, dst);
+          } catch {
+            // skip invalid relative path
+          }
+        }
+      };
+
+      const restoreBestSnapshot = (): string[] => {
+        const restored: string[] = [];
+        const allCandidates = Array.from(new Set([...getTrackedDeliverables(), ...candidateDeliverables]));
+        for (const rel of allCandidates) {
+          if (isValidLocalDeliverable(rel)) continue;
+          for (const label of ['best_feasible', 'best_valid'] as const) {
+            try {
+              const snap = resolveConfinedPath(tempWorkdir, `.ple_snapshots/${label}/${rel}`);
+              const dst = resolveConfinedPath(tempWorkdir, rel);
+              if (fs.existsSync(snap) && fs.lstatSync(snap).isFile() && fs.statSync(snap).size > 0) {
+                fs.mkdirSync(path.dirname(dst), { recursive: true });
+                if (fs.existsSync(dst) && fs.lstatSync(dst).isSymbolicLink()) fs.unlinkSync(dst);
+                fs.copyFileSync(snap, dst);
+                restored.push(`${rel}<-${label}`);
+                break;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        return restored;
+      };
+
+      const runDeterministicVerifyGate = async (): Promise<{ passed: boolean; report: string }> => {
+        const tracked = getTrackedDeliverables();
+        const pyGate = `
+import json, os, subprocess, sys, zipfile, xml.etree.ElementTree as ET
+tracked = json.loads(sys.argv[1])
+ERR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!')
+rows, symlinks, format_errors = [], [], []
+max_mtime = 0.0
+for root, dirs, files in os.walk('.'):
+    dirs[:] = [d for d in sorted(dirs) if not d.startswith('.') and d != 'ple_tool_outputs']
+    for fn in sorted(files):
+        if fn.startswith('.'): continue
+        p = os.path.relpath(os.path.join(root, fn), '.')
+        is_link = os.path.islink(p)
+        sz = os.path.getsize(p) if os.path.exists(p) else -1
+        rows.append(f'{p}: {sz}B' + (' [SYMLINK]' if is_link else ' [regular]'))
+        if is_link:
+            symlinks.append(p)
+        elif sz > 0:
+            max_mtime = max(max_mtime, os.path.getmtime(p))
+            ext = os.path.splitext(p)[1].lower()
+            try:
+                if ext == '.json': json.load(open(p, encoding='utf-8'))
+                elif ext in ('.xlsx', '.xlsm'):
+                    with zipfile.ZipFile(p) as zf:
+                        sheets = [n for n in zf.namelist() if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]
+                        if not sheets: format_errors.append(f'{p}: xlsx missing worksheets')
+                        for n in sheets:
+                            r = ET.fromstring(zf.read(n))
+                            for c in r.iter():
+                                if c.tag.endswith('}v') and c.text and c.text.strip() in ERR_TOKENS:
+                                    format_errors.append(f'{p}: formula error {c.text.strip()} in {n}')
+                elif ext == '.docx':
+                    with zipfile.ZipFile(p) as zf:
+                        if 'word/document.xml' not in zf.namelist(): format_errors.append(f'{p}: missing word/document.xml')
+                        else: ET.fromstring(zf.read('word/document.xml'))
+                elif ext == '.pdf':
+                    if not open(p, 'rb').read(16).startswith(b'%PDF-'): format_errors.append(f'{p}: missing %PDF-')
+            except Exception as e:
+                format_errors.append(f'{p}: open check failed ({e})')
+missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]
+verify_status, verify_out = 'not_present', ''
+if os.path.isfile('.ple_state/verify.py'):
+    vm = os.path.getmtime('.ple_state/verify.py')
+    r = subprocess.run([sys.executable, '.ple_state/verify.py'], capture_output=True, text=True, timeout=30)
+    verify_out = (r.stdout + r.stderr).strip()[:1200]
+    verify_status = 'pass' if r.returncode == 0 else f'fail({r.returncode})'
+    if vm < max_mtime and r.returncode != 0: verify_status += ':stale'
+passed = not missing and not symlinks and not format_errors and verify_status in ('not_present', 'pass') and len(tracked) > 0
+print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': missing, 'symlinks': symlinks, 'format_errors': format_errors, 'verify_out': verify_out, 'files': rows[:30]}))
+`;
+        try {
+          const { stdout } = await execFileAsync('python3', ['-c', pyGate, JSON.stringify(tracked)], {
+            cwd: tempWorkdir,
+            timeout: 35000,
+            maxBuffer: 2 * 1024 * 1024,
+            shell: false,
+          });
+          const resObj = JSON.parse(stdout.trim() || '{}') as {
+            passed?: boolean;
+            verify_status?: string;
+            missing?: string[];
+            symlinks?: string[];
+            format_errors?: string[];
+            verify_out?: string;
+            files?: string[];
+          };
+          const passed = Boolean(resObj.passed);
+          if (passed) {
+            saveSnapshot(resObj.verify_status === 'pass' ? 'best_feasible' : 'best_valid');
+          }
+          const summaryLines = [
+            `GATE_PASS: ${passed}`,
+            `MISSING: ${JSON.stringify(resObj.missing || [])}`,
+            `SYMLINKS: ${JSON.stringify(resObj.symlinks || [])}`,
+            `FORMAT_ERRORS: ${JSON.stringify(resObj.format_errors || [])}`,
+            `VERIFY_PY: ${resObj.verify_status || 'not_present'}`,
+            resObj.verify_out ? `VERIFY_OUT: ${resObj.verify_out}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+          return { passed, report: summaryLines };
+        } catch (err) {
+          return {
+            passed: false,
+            report: `Pre-Exit Gate execution error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      };
+
       const hasDeliverableOnDisk = (): boolean => {
         const current: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
         collectFilesRecursive(tempWorkdir, tempWorkdir, current, initialSnapshots, scratchScripts);
@@ -1570,10 +2134,7 @@ async function runApp() {
 
       const messages: Array<Record<string, unknown>> = [
         { role: 'system', content: systemPrompt },
-        {
-          role: 'user',
-          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files (${streamed.workspaceFiles.length}): ${seededPreviewList || 'none'}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all) and Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools (bash to run python3/shell checks, write_file and edit_file for text/JSON/CSV/Markdown or python3 in bash for binary .xlsx/.pdf/.zip), verify calculations in code, write EVERY requested deliverable file to disk, and finish with a concise summary naming each deliverable path.`,
-        },
+        { role: 'user', content: baseUserPrompt },
       ];
 
       const maxTurns = job.maxTurns;
@@ -1656,8 +2217,11 @@ async function runApp() {
       const runToolCalls = async (
         turnIdx: number,
         toolCalls: Array<{ id?: string; type?: string; function?: { name?: string; arguments?: string } }>,
-        remainingAfterTurn: number
+        remainingAfterTurn: number,
+        finishReason?: string | null
       ) => {
+        let mutatedThisTurn = false;
+        const guardHints: string[] = [];
         for (let i = 0; i < toolCalls.length; i++) {
           const call = toolCalls[i];
           const fnName = call.function?.name || '';
@@ -1680,7 +2244,38 @@ async function runApp() {
             }
           }
 
-          let toolOutput = await executeSandboxTool(tempWorkdir, fnName, args, scratchScripts);
+          let toolOutput = await executeSandboxTool(tempWorkdir, fnName, args, scratchScripts, {
+            spillSeqRef,
+            onPinState: (updates) => {
+              Object.assign(pinnedState, updates);
+              rebuildPinnedUserMessage();
+            },
+            onImageRendered: (label, dataUrl) => {
+              pendingImages.push({ label, dataUrl });
+            },
+          });
+
+          if (finishReason === 'length' && typeof args._parseError === 'string') {
+            toolOutput += ` Truncated Tool-Call Guard: response hit max output tokens while emitting tool JSON; write large files in parts or via python3 in bash.`;
+          }
+          if ((fnName === 'write_file' || fnName === 'edit_file') && !/^error:/i.test(toolOutput)) {
+            mutatedThisTurn = true;
+          } else if (fnName === 'bash' && /^exit 0\b/.test(toolOutput)) {
+            const cmd = String(args.command || '').trim();
+            if (!/^(ls|find|pwd|cat|head|tail|wc|which)\b/.test(cmd)) mutatedThisTurn = true;
+          }
+
+          const errSig = normalizeErrorSignature(fnName, args, toolOutput);
+          if (errSig) {
+            const cnt = (errorCounts.get(errSig) || 0) + 1;
+            errorCounts.set(errSig, cnt);
+            if (cnt >= MAX_REPEAT_FAILURES) {
+              guardHints.push(
+                `Repeat-failure guard: '${fnName}' hit ${cnt} identical errors. Switch strategy, inspect .ple_state/precedence.md, or simplify.`
+              );
+            }
+          }
+
           if (i === toolCalls.length - 1 && remainingAfterTurn <= 3 && remainingAfterTurn > 0) {
             toolOutput += `\n\n[Turn budget notice: ${remainingAfterTurn} turn(s) remaining. Ensure all required deliverables are written to disk immediately.]`;
           }
@@ -1699,6 +2294,33 @@ async function runApp() {
             content: toolOutput,
           });
         }
+
+        if (mutatedThisTurn) {
+          turnsSinceMutation = 0;
+          lastGatePassed = false;
+        } else {
+          turnsSinceMutation += 1;
+        }
+        if (turnsSinceMutation >= MAX_STAGNATION_TURNS) {
+          turnsSinceMutation = 0;
+          guardHints.push(
+            `Stagnation guard: ${MAX_STAGNATION_TURNS} turns elapsed without creating or modifying a deliverable. Materialize a valid baseline deliverable now.`
+          );
+        }
+        if (pendingImages.length > 0) {
+          const imgParts: Array<Record<string, unknown>> = [
+            {
+              type: 'text',
+              text: `Visual inspection render(s): ${pendingImages.map((im) => im.label).join(', ')}`,
+            },
+            ...pendingImages.map((im) => ({ type: 'image_url', image_url: { url: im.dataUrl } })),
+          ];
+          messages.push({ role: 'user', content: imgParts });
+          pendingImages.length = 0;
+        }
+        if (guardHints.length > 0) {
+          messages.push({ role: 'user', content: guardHints.join('\n') });
+        }
       };
 
       for (let turn = 0; turn < maxTurns; turn++) {
@@ -1711,7 +2333,7 @@ async function runApp() {
               step: trace.length + 1,
               direction: 'harness->orchestrator',
               type: 'log',
-              summary: `context: compacted ${cuts} old tool outputs (custom-openai threshold)`,
+              summary: `context: compacted ${cuts} old tool outputs/images (custom-openai threshold)`,
               payload: { cuts },
             });
           }
@@ -1782,7 +2404,8 @@ async function runApp() {
           },
         });
 
-        const msg = data.choices?.[0]?.message;
+        const choice = data.choices?.[0];
+        const msg = choice?.message;
         if (!msg) break;
 
         const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
@@ -1796,9 +2419,10 @@ async function runApp() {
             type: 'function',
             function: {
               name: tc.function?.name || '',
-              arguments: typeof tc.function?.arguments === 'string'
-                ? tc.function.arguments
-                : JSON.stringify(tc.function?.arguments || {}),
+              arguments:
+                typeof tc.function?.arguments === 'string'
+                  ? tc.function.arguments
+                  : JSON.stringify(tc.function?.arguments || {}),
             },
           }));
         }
@@ -1824,11 +2448,30 @@ async function runApp() {
             });
             continue;
           }
+          if (!lastGatePassed && gateRetries < MAX_GATE_RETRIES && turn < maxTurns - 1) {
+            const gate = await runDeterministicVerifyGate();
+            lastGatePassed = gate.passed;
+            trace.push({
+              step: trace.length + 1,
+              direction: 'orchestrator->harness',
+              type: 'log',
+              summary: `Pre-Exit Gate ${gate.passed ? 'PASSED' : 'FAILED'}`,
+              payload: gate,
+            });
+            if (!gate.passed) {
+              gateRetries++;
+              messages.push({
+                role: 'user',
+                content: `Pre-Exit Verification Gate FAILED (attempt ${gateRetries}/${MAX_GATE_RETRIES}):\n${gate.report}\n\nFix any missing/corrupt deliverable, formula error, or .ple_state/verify.py failure right now before finishing.`,
+              });
+              continue;
+            }
+          }
           finalMessage = candidateText;
           break;
         }
 
-        await runToolCalls(turn, toolCalls, maxTurns - (turn + 1));
+        await runToolCalls(turn, toolCalls, maxTurns - (turn + 1), choice?.finish_reason);
       }
 
       // Final tool-enabled flush turn if the loop exited without writing any deliverable
@@ -1843,6 +2486,7 @@ async function runApp() {
           if (flushResp.ok) {
             const flushData = await parseUpstreamJson<{
               choices?: Array<{
+                finish_reason?: string | null;
                 message?: {
                   content?: string | null;
                   tool_calls?: Array<{
@@ -1867,7 +2511,8 @@ async function runApp() {
                 payload: { type: 'usage', model: modelName, input_tokens: fIn, output_tokens: fOut },
               });
             }
-            const flushMsg = flushData.choices?.[0]?.message;
+            const flushChoice = flushData.choices?.[0];
+            const flushMsg = flushChoice?.message;
             const flushCalls = Array.isArray(flushMsg?.tool_calls) ? flushMsg.tool_calls : [];
             if (flushMsg) {
               messages.push({
@@ -1880,16 +2525,17 @@ async function runApp() {
                         type: 'function',
                         function: {
                           name: tc.function?.name || '',
-                          arguments: typeof tc.function?.arguments === 'string'
-                            ? tc.function.arguments
-                            : JSON.stringify(tc.function?.arguments || {}),
+                          arguments:
+                            typeof tc.function?.arguments === 'string'
+                              ? tc.function.arguments
+                              : JSON.stringify(tc.function?.arguments || {}),
                         },
                       })),
                     }
                   : {}),
               });
               if (flushCalls.length > 0) {
-                await runToolCalls(maxTurns, flushCalls, 0);
+                await runToolCalls(maxTurns, flushCalls, 0, flushChoice?.finish_reason);
               } else if (!finalMessage && flushMsg.content) {
                 finalMessage = stripThinkBlocks(flushMsg.content);
               }
@@ -1898,6 +2544,18 @@ async function runApp() {
         } catch {
           // proceed to final collection & wrap-up
         }
+      }
+
+      // Deterministic Finalizer (`FIN`): restore valid snapshot if any deliverable was left missing/corrupt
+      const restoredPaths = restoreBestSnapshot();
+      if (restoredPaths.length > 0) {
+        trace.push({
+          step: trace.length + 1,
+          direction: 'harness->orchestrator',
+          type: 'log',
+          summary: `Deterministic Finalizer restored from snapshot: ${restoredPaths.join(', ')}`,
+          payload: { restoredPaths },
+        });
       }
 
       const producedFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
@@ -2542,11 +3200,11 @@ async function runApp() {
       const criteriaResults: TaskCriterionResult[] = [
         {
           id: 'C1',
-          description: 'custom-openai-harness layout, LICENSE, py_compile & taskbridge parity',
+          description: 'custom-openai-harness layout, LICENSE, py_compile & Protocol v1 finalizer parity',
           passed: pyLines.some((l) => l.includes('parity')),
           points: 1,
           maxPoints: 1,
-          reason: 'Verified Apache-2.0 LICENSE, requirements.txt, py_compile, and taskbridge.py parity with ple/sample_submissions/custom-openai.',
+          reason: 'Verified Apache-2.0 LICENSE, requirements.txt, py_compile, and Protocol v1 WebSocket bridge + Deterministic Finalizer parity.',
         },
         {
           id: 'C2',
@@ -2558,11 +3216,11 @@ async function runApp() {
         },
         {
           id: 'C3',
-          description: 'serve.py runtime loop (tools, inspect_artifact, pin_state, verify gate, dynamic effort, MCP, remedy, compact, cancel)',
+          description: 'serve.py 4-phase runtime loop (spilling, snapshots, pin_state, pre-exit gate, vision, stagnation guard, cancel)',
           passed: pyLines.some((l) => l.includes('runtime loop')),
           points: 1,
           maxPoints: 1,
-          reason: 'Exercised inspect_artifact (.xlsx/.dxf/.json), pin_state compaction immunity, verification gate, dynamic reasoning_effort, 400 fallbacks, MCP, and cancel.',
+          reason: 'Exercised zero-loss output spilling, .ple_state pinning, snapshot restore finalizer, Pre-Exit Gate XML/verify.py checks, render_visual + image pruning, truncation/stagnation guards, MCP, and cancel.',
         },
         {
           id: 'C4',

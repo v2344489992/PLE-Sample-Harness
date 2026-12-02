@@ -1483,13 +1483,17 @@ function escapePyTripleQuote(text: string): string {
 function buildCustomOpenAiReadmeMd(c: SubmissionConfig): string {
   return `# ${c.name} (Custom OpenAI PLE Harness)
 
-Submission built from the official \`ple/sample_submissions/custom-openai\` architecture.
+Submission built from the official \`ple/sample_submissions/custom-openai\` architecture with 4-phase PLE engineering hardening.
 
 ## Files
 
 - \`submission.yaml\`: Manifest configured for \`${c.modelId}\` with \`COMPACT_AT_TOKENS\` and \`MAX_OUTPUT_TOKENS\`.
-- \`serve.py\`: OpenAI Chat Completions + Responses API (\`gpt-6\` / \`/v1/responses\`) streaming agent loop with \`bash\`, \`read_file\`, \`write_file\` (\`append\`), \`edit_file\` (\`replace_all\`), adaptive MCP discovery (\`<server>__<tool>\` or \`mcp_find\`/\`mcp_call\`), auto-remediation (\`remedy\`), and compaction (\`compact\`/\`cut_unread\`).
-- \`taskbridge.py\`: Official Serve Protocol v1 WebSocket bridge (\`0.0.0.0:$PORT\`, \`MAX_FRAME = 16 MiB\`) with \`Session\`, chunked \`write_file\`, Streamable HTTP MCP client, and cancel propagation.
+- \`serve.py\`: OpenAI Chat Completions + Responses API (\`gpt-6\` / \`/v1/responses\`) streaming agent loop with:
+  - **Phase 1 (Zero-Loss I/O & Deliverable Safety)**: Spills \`>30k\` char tool outputs to disk (\`/tmp/ple_tool_outputs/\` with \`.ple_state/tool_outputs/\` fallback), tracks \`.ple_state/manifest.json\`, maintains \`.ple_snapshots/{best_valid,best_feasible}/\` via \`.ple_state/ple_snap.py\`, guards against truncated \`finish_reason=length\` tool calls, reserves \`60s\` for final flush, and registers a Deterministic Finalizer.
+  - **Phase 2 (Pinned State Across Compaction)**: Static byte-0 \`SYSTEM\` prompt in \`messages[0]\`, protected \`.ple_state/\` (\`manifest.json\`, \`precedence.md\`, \`facts_register.json\`, \`checklist.json\`, \`verify.py\`) synced via \`pin_state\` into \`messages[1]\`, and immune to \`compact()\` / \`remedy()\`.
+  - **Phase 3 (Pre-Exit Verification Gate)**: Capped deterministic regular-file, non-symlink, native format open-checks, Excel formula-error scan (\`#REF!/#DIV/0!/#VALUE!/#NAME?\`), and \`.ple_state/verify.py\` verification before exit.
+  - **Phase 4 (Domain Tooling & Loop Guard)**: Startup Python/CLI capability probe, \`.ple_state/render_view.py\` + native multimodal \`image_url\` pass-through with 4-turn image pruning, and normalized repeat-failure / stagnation guard.
+- \`taskbridge.py\`: Serve Protocol v1 WebSocket bridge (\`0.0.0.0:$PORT\`, \`MAX_FRAME = 16 MiB\`) with \`Session.register_finalizer\`, deterministic snapshot recovery on normal exit & cancel, chunked \`write_file\`, and Streamable HTTP MCP client.
 - \`requirements.txt\`: Pinned \`openai==3.26.1\` and \`websockets==15.0.1\`.
 
 ## Verification
@@ -1512,9 +1516,11 @@ from collections.abc import Awaitable, Callable
 import inspect
 import json
 import os
+import shutil
 import sys
 from typing import Any
 import uuid
+import zipfile
 import websockets
 
 MAX_FRAME = 16 << 20
@@ -1546,6 +1552,10 @@ class Session:
         self._mcp_headers: dict[str, dict[str, str]] = {}
         self._mcp_id = 0
         self._send_lock = asyncio.Lock()
+        self._finalizer: Callable[[], Awaitable[str | None]] | None = None
+
+    def register_finalizer(self, fn: Callable[[], Awaitable[str | None]]) -> None:
+        self._finalizer = fn
 
     def close_pending(self, reason: str = "connection lost") -> None:
         self._cancelled = True
@@ -1711,6 +1721,106 @@ class Session:
         await self._send(frame)
 
 
+def _is_valid_deliverable_file(file_path: str) -> bool:
+    if not os.path.isfile(file_path) or os.path.islink(file_path):
+        return False
+    try:
+        if os.path.getsize(file_path) <= 0:
+            return False
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext == ".json":
+            json.load(open(file_path, "r", encoding="utf-8"))
+        elif ext in (".xlsx", ".xlsm", ".docx", ".zip"):
+            with zipfile.ZipFile(file_path, "r") as zf:
+                names = set(zf.namelist())
+                if ext == ".docx" and "word/document.xml" not in names:
+                    return False
+                if ext in (".xlsx", ".xlsm") and not any(n.startswith("xl/worksheets/sheet") for n in names):
+                    return False
+        elif ext == ".pdf":
+            with open(file_path, "rb") as fh:
+                if not fh.read(16).startswith(b"%PDF-"):
+                    return False
+        elif ext == ".ifc":
+            with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                if "ISO-10303-21" not in fh.read(2048):
+                    return False
+        elif ext == ".dxf":
+            with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                txt = fh.read(200_000)
+                if "SECTION" not in txt and "EOF" not in txt:
+                    return False
+        return True
+    except Exception:
+        return False
+
+
+def verify_and_restore_local(workdir: str) -> str:
+    if not workdir or not os.path.isdir(workdir):
+        return ""
+    base = os.path.realpath(workdir)
+    manifest_path = os.path.join(base, ".ple_state", "manifest.json")
+    if not os.path.isfile(manifest_path):
+        return ""
+    try:
+        manifest = json.load(open(manifest_path, "r", encoding="utf-8"))
+    except Exception:
+        return ""
+    deliverables = manifest.get("deliverables")
+    if not isinstance(deliverables, list) or not deliverables:
+        return ""
+    restored, missing = [], []
+    for rel in deliverables:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        clean_rel = rel.lstrip("/")
+        if clean_rel.startswith("app/"):
+            clean_rel = clean_rel[4:]
+        target = os.path.realpath(os.path.join(base, clean_rel))
+        if target != base and not target.startswith(base + os.sep):
+            continue
+        if _is_valid_deliverable_file(target):
+            continue
+        recovered = False
+        for snap_label in ("best_feasible", "best_valid"):
+            snap_src = os.path.realpath(os.path.join(base, ".ple_snapshots", snap_label, clean_rel))
+            if snap_src.startswith(base + os.sep) and _is_valid_deliverable_file(snap_src):
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if os.path.islink(target):
+                    os.unlink(target)
+                shutil.copyfile(snap_src, target)
+                restored.append(f"{clean_rel}<-{snap_label}")
+                recovered = True
+                break
+        if not recovered:
+            missing.append(clean_rel)
+    notes = []
+    if restored:
+        notes.append("restored from snapshot: " + ", ".join(restored))
+    if missing:
+        notes.append("unverified/missing deliverables: " + ", ".join(missing))
+    return "; ".join(notes)
+
+
+async def _run_finalizer(session: Session, timeout: float = 4.0) -> str:
+    note = ""
+    if session._finalizer is not None and not session._cancelled:
+        try:
+            res = await asyncio.wait_for(session._finalizer(), timeout=timeout)
+            if isinstance(res, str) and res.strip():
+                note = res.strip()
+        except Exception:
+            pass
+    if not note:
+        note = verify_and_restore_local(session.workdir)
+    if note and not session._cancelled:
+        try:
+            await session.log(f"finalizer: {note}")
+        except Exception:
+            pass
+    return note
+
+
 async def _serve(solve: Callable[[Session], Awaitable[str]], ws: Any) -> None:
     task = json.loads(await ws.recv())
     if task.get("type") != "task":
@@ -1738,14 +1848,22 @@ async def _serve(solve: Callable[[Session], Awaitable[str]], ws: Any) -> None:
     try:
         if solve_task in done:
             final_msg = await solve_task
-            await session._send({"type": "done", "final_message": final_msg or ""})
+            fin_note = await _run_finalizer(session, timeout=4.0)
+            msg = final_msg or ""
+            if fin_note:
+                msg = f"{msg}\\n[Finalizer: {fin_note}]".strip()
+            await session._send({"type": "done", "final_message": msg})
         else:
             solve_task.cancel()
             try:
                 await solve_task
             except BaseException:
                 pass
-            await session._send({"type": "done", "final_message": "Stopped early: task cancelled."})
+            fin_note = await _run_finalizer(session, timeout=1.5)
+            cancel_msg = "Stopped early: task cancelled."
+            if fin_note:
+                cancel_msg = f"{cancel_msg}\\n[Finalizer: {fin_note}]"
+            await session._send({"type": "done", "final_message": cancel_msg})
     except Exception as exc:
         print(f"taskbridge error: {exc}", file=sys.stderr)
         try:
@@ -1773,12 +1891,14 @@ function buildCustomOpenAiServePy(c: SubmissionConfig): string {
   const customGuidance = escapePyTripleQuote(
     [c.systemPrompt.trim(), c.harnessNote.trim()].filter(Boolean).join('\n\n')
   );
-  return `"""OpenAI tool-calling harness adapted from ple/sample_submissions/custom-openai/serve.py with PLE upgrades."""
+  return `"""OpenAI tool-calling harness adapted from ple/sample_submissions/custom-openai/serve.py with 4-phase PLE upgrades."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
+import hashlib
 import io
 import json
 import os
@@ -1801,16 +1921,25 @@ EFFORT = os.environ.get("REASONING_EFFORT") or (
 DYNAMIC_EFFORT = os.environ.get("DYNAMIC_EFFORT", "1") != "0"
 EXPLORE_EFFORT = os.environ.get("EXPLORE_EFFORT", "medium")
 VERIFY_PASSES = int(os.environ.get("VERIFY_PASSES", "1"))
+MAX_GATE_RETRIES = int(os.environ.get("MAX_GATE_RETRIES", "4"))
 RESPONSES_MODELS = ("gpt-6",)
 RESPONSES_ONLY = re.compile(r"/v1/responses|not supported.{0,80} in /v1/chat/completions")
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "${resolveCompactAtTokens(c) ?? 150000}"))
 TOOL_RESULT_CHARS = 30_000
+SPILL_DIR = "/tmp/ple_tool_outputs"
+SPILL_FALLBACK_DIR = ".ple_state/tool_outputs"
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+IMAGE_PRUNE_TURNS = 4
+MAX_REPEAT_FAILURES = 3
+MAX_STAGNATION_TURNS = 8
 DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
+FINISH_RESERVE_SEC = 60
 RETRY_WAITS = (5, 15, 30, 60, 120)
+INTERNAL_PREFIXES = (".ple_state/", ".ple_snapshots/", "ple_tool_outputs/")
 CONTEXT_FULL = re.compile(
     r"context.?(length|window|size|limit)|maximum context|too many tokens|prompt is too long|maximum prompt length"
     r"|(input|prompt|request|messages?)\\b[^.]{0,40}(too long|exceed)|exceed[^.]{0,40}(token|context)",
@@ -1820,9 +1949,137 @@ UNSUPPORTED = re.compile(
     r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not (allowed|permitted)|extra (inputs|fields)|unexpected",
     re.I,
 )
-CALL_FIELDS = {"index", "id", "type", "function"}
-FUNCTION_FIELDS = {"name", "arguments"}
-DELTA_FIELDS = {"role", "content", "tool_calls", "function_call", "refusal", "audio", "annotations", "reasoning_content", "reasoning"}
+
+SNAPSHOT_HELPER_PY = '''#!/usr/bin/env python3
+import json, os, shutil, sys, zipfile
+
+ROOT = os.path.realpath(".")
+MANIFEST = os.path.join(ROOT, ".ple_state", "manifest.json")
+SNAP_ROOT = os.path.join(ROOT, ".ple_snapshots")
+
+def is_valid(p):
+    if not os.path.isfile(p) or os.path.islink(p) or os.path.getsize(p) <= 0:
+        return False
+    ext = os.path.splitext(p)[1].lower()
+    try:
+        if ext == ".json":
+            json.load(open(p, "r", encoding="utf-8"))
+        elif ext in (".xlsx", ".xlsm", ".docx", ".zip"):
+            with zipfile.ZipFile(p, "r") as zf:
+                names = set(zf.namelist())
+                if ext == ".docx" and "word/document.xml" not in names:
+                    return False
+                if ext in (".xlsx", ".xlsm") and not any(n.startswith("xl/worksheets/sheet") for n in names):
+                    return False
+        elif ext == ".pdf":
+            with open(p, "rb") as fh:
+                if not fh.read(16).startswith(b"%PDF-"):
+                    return False
+        return True
+    except Exception:
+        return False
+
+def load_deliverables():
+    if not os.path.isfile(MANIFEST):
+        return []
+    try:
+        data = json.load(open(MANIFEST, "r", encoding="utf-8"))
+        return [d for d in data.get("deliverables", []) if isinstance(d, str) and d.strip()]
+    except Exception:
+        return []
+
+def clean_rel(p):
+    p = p.lstrip("/")
+    return p[4:] if p.startswith("app/") else p
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+label = sys.argv[2] if len(sys.argv) > 2 else "best_valid"
+if label not in ("best_valid", "best_feasible"):
+    label = "best_valid"
+
+if cmd == "save":
+    saved = []
+    for rel in load_deliverables():
+        c = clean_rel(rel)
+        src = os.path.realpath(os.path.join(ROOT, c))
+        if not src.startswith(ROOT + os.sep) or not is_valid(src):
+            continue
+        dst = os.path.realpath(os.path.join(SNAP_ROOT, label, c))
+        if not dst.startswith(SNAP_ROOT + os.sep):
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(src, dst)
+        saved.append(c)
+    print(json.dumps({"action": "save", "label": label, "saved": saved}))
+elif cmd == "restore":
+    restored = []
+    for rel in load_deliverables():
+        c = clean_rel(rel)
+        src = os.path.realpath(os.path.join(SNAP_ROOT, label, c))
+        dst = os.path.realpath(os.path.join(ROOT, c))
+        if not src.startswith(SNAP_ROOT + os.sep) or not dst.startswith(ROOT + os.sep):
+            continue
+        if is_valid(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(dst):
+                os.unlink(dst)
+            shutil.copyfile(src, dst)
+            restored.append(c)
+    print(json.dumps({"action": "restore", "label": label, "restored": restored}))
+'''
+
+RENDER_VIEW_HELPER_PY = '''#!/usr/bin/env python3
+import os, shutil, subprocess, sys
+
+if len(sys.argv) < 2:
+    sys.exit(2)
+
+src = sys.argv[1]
+page = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+if not os.path.isfile(src):
+    sys.exit(1)
+
+ext = os.path.splitext(src)[1].lower()
+out_dir = "/tmp/ple_renders"
+try:
+    os.makedirs(out_dir, exist_ok=True)
+    probe = os.path.join(out_dir, ".write_test")
+    open(probe, "wb").close()
+    os.unlink(probe)
+except Exception:
+    out_dir = os.path.join(".ple_state", "renders")
+    os.makedirs(out_dir, exist_ok=True)
+
+stem = os.path.basename(src).replace(" ", "_")
+out_png = os.path.join(out_dir, f"{stem}_p{page}.png")
+
+if ext == ".pdf" and shutil.which("pdftoppm"):
+    prefix = os.path.join(out_dir, f"{stem}_ppm")
+    subprocess.run(["pdftoppm", "-png", "-r", "150", "-f", str(page), "-l", str(page), src, prefix], capture_output=True)
+    for fn in sorted(os.listdir(out_dir)):
+        if fn.startswith(f"{stem}_ppm") and fn.endswith(".png"):
+            shutil.move(os.path.join(out_dir, fn), out_png)
+            print(f"[IMAGE_ARTIFACT:{out_png}]")
+            sys.exit(0)
+if ext == ".png":
+    shutil.copyfile(src, out_png)
+    print(f"[IMAGE_ARTIFACT:{out_png}]")
+    sys.exit(0)
+try:
+    from PIL import Image, ImageDraw
+    if ext in (".jpg", ".jpeg", ".bmp", ".tif", ".tiff"):
+        Image.open(src).convert("RGB").save(out_png, "PNG")
+    else:
+        img = Image.new("RGB", (900, 500), (248, 250, 252))
+        d = ImageDraw.Draw(img)
+        d.rectangle([20, 20, 880, 480], outline=(30, 41, 59), width=2)
+        d.text((40, 40), f"Artifact Preview: {src} ({ext})", fill=(15, 23, 42))
+        img.save(out_png, "PNG")
+    print(f"[IMAGE_ARTIFACT:{out_png}]")
+except Exception as exc:
+    print(f"render_view unavailable: {exc}")
+    sys.exit(1)
+'''
 
 client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
@@ -1837,9 +2094,9 @@ SYSTEM = """You are an expert engineer working on a task in a Linux container. Y
 
 """ + USER_GUIDANCE + """
 
-- Use inspect_artifact for spreadsheets (.xlsx), CAD/BIM (.dxf, .ifc), PDFs, and raster drawings before guessing callouts.
-- Call pin_state right after inspecting inputs to lock units, design codes, boundary conditions, and deliverable paths across compaction.
-- Write every deliverable as a regular file (never a symlink) at its exact path and verify numbers/units in Python.
+- Phase 0 Triage (Turns 1-3): Read input artifacts via inspect_artifact (set render_visual=true for CAD/drawings/PDF schematics), resolve superseding revisions, and call pin_state to lock requirements, units, deliverable paths, precedence, facts_register, and checklist into .ple_state/.
+- Deliverable Safety & Snapshots: Write regular non-symlink deliverables cleanly at exact paths, write .ple_state/verify.py self-checks, and checkpoint valid versions via python3 .ple_state/ple_snap.py save best_valid (or best_feasible).
+- Pre-Exit Verification: Reopen every deliverable, confirm zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), and pass .ple_state/verify.py before finishing.
 You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) and the key results."""
 
@@ -1886,27 +2143,60 @@ TOOLS = [
     ),
     tool(
         "inspect_artifact",
-        "Summarize structured engineering artifacts (.xlsx, .xlsm, .docx, .dxf, .ifc, .pdf, .csv, .json, .zip, or images).",
+        "Summarize structured engineering artifacts (.xlsx, .xlsm, .docx, .dxf, .ifc, .pdf, .csv, .json, .zip, or images). Set render_visual=true to attach rendered PNG vision frames.",
         ["path"],
         path={"type": "string"},
         max_pages={"type": "integer"},
         max_rows={"type": "integer"},
+        render_visual={"type": "boolean"},
     ),
     tool(
         "pin_state",
-        "Pin governing engineering requirements, units, code clauses, parameters, and deliverable paths across compaction.",
+        "Pin governing engineering requirements, document precedence, verified facts, checklist, and deliverable paths into .ple_state/ across compaction.",
         [],
         objective={"type": "string"},
+        task_type={"type": "string"},
         units_and_codes={"type": "string"},
         parameters={"type": "string"},
         deliverables={"type": "string"},
         decisions={"type": "string"},
+        precedence={"type": "string"},
+        facts_register={"type": "string"},
+        checklist={"type": "string"},
     ),
 ]
 MCP_TOOLS = [
     tool("mcp_find", "Show the description and parameters of the task's own tools that match a query.", ["query"], query={"type": "string"}),
     tool("mcp_call", "Run one of the task's own tools.", ["server", "name", "arguments"], server={"type": "string"}, name={"type": "string"}, arguments={"type": "object"}),
 ]
+
+
+def extract_deliverable_paths(instruction: str) -> list[str]:
+    exts = "xlsx|xlsm|xls|docx|pdf|json|csv|tsv|md|txt|py|dxf|ifc|step|stp|stl|zip|yaml|yml|html|png"
+    pattern = re.compile(rf"(?<![\\w:/])(?:/app/)?([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\\.(?:{exts}))(?![\\w.])")
+    found: list[str] = []
+    for match in pattern.finditer(instruction or ""):
+        c = match.group(1).lstrip("/")
+        if any(c.startswith(pfx) for pfx in INTERNAL_PREFIXES):
+            continue
+        if c not in found:
+            found.append(c)
+    return found[:24]
+
+
+def normalize_error_signature(tool_name: str, args: dict[str, Any], output: str) -> str | None:
+    text = (output or "").strip()
+    is_err = text.startswith("error:") or text.startswith("tool error")
+    if not is_err and tool_name == "bash":
+        m = re.match(r"exit\\s+(-?\\d+)", text)
+        if m and m.group(1) != "0":
+            is_err = True
+    if not is_err:
+        return None
+    norm_args = json.dumps(args, sort_keys=True, ensure_ascii=False)[:300]
+    first_lines = " ".join(ln.strip() for ln in text.splitlines()[:4])
+    sig_body = re.sub(r"\\b\\d+\\b", "#", first_lines)[:180]
+    return hashlib.sha256(f"{tool_name}|{norm_args}|{sig_body}".encode("utf-8")).hexdigest()[:16]
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -1942,7 +2232,16 @@ class Agent:
         self.instruction_base = ""
         self.pinned_state: dict[str, str] = {}
         self.written_paths: list[str] = []
+        self.manifest_deliverables: list[str] = []
+        self.capability_summary = ""
         self.verify_round = 0
+        self.gate_retries = 0
+        self._last_gate_passed = True
+        self.error_counts: dict[str, int] = {}
+        self.turns_since_mutation = 0
+        self.pending_images: list[tuple[str, str]] = []
+        self.spill_seq = 0
+        self._snapshot_hint = ""
         loop = asyncio.get_running_loop()
         self.deadline = loop.time() + (session.timeout_sec or ${c.agentTimeoutSec})
         self.finish_margin = min(FINISH_MARGIN_SEC, (session.timeout_sec or ${c.agentTimeoutSec}) / 4)
@@ -1979,6 +2278,119 @@ class Agent:
             self.effort_tier = "solve"
             return
         self.effort_tier = "explore"
+
+    def _normalize_rel_path(self, path: str) -> str | None:
+        raw = (path or "").strip()
+        if not raw:
+            return None
+        base = self.session.workdir.rstrip("/") + "/"
+        if raw.startswith(base):
+            raw = raw[len(base):]
+        elif raw.startswith("/app/"):
+            raw = raw[5:]
+        elif raw.startswith("/"):
+            return None
+        clean = posixpath.normpath(raw.lstrip("./"))
+        if clean.startswith("..") or clean == ".":
+            return None
+        if any(clean == p.rstrip("/") or clean.startswith(p) for p in INTERNAL_PREFIXES):
+            return None
+        return clean
+
+    def _track_deliverable_path(self, path: str) -> None:
+        clean = self._normalize_rel_path(path)
+        if not clean:
+            return
+        if path not in self.written_paths:
+            self.written_paths.append(path)
+        if clean not in self.manifest_deliverables:
+            self.manifest_deliverables.append(clean)
+
+    def _refresh_pinned_message(self) -> None:
+        if len(self.messages) < 2:
+            return
+        sections = [self.instruction_base or self.session.instruction]
+        if self.capability_summary:
+            sections.append(f"## Sandbox Environment & Capabilities\\n{self.capability_summary}")
+        lines = [f"- **{k}**: {v}" for k, v in self.pinned_state.items() if v]
+        if lines:
+            sections.append("## Pinned Engineering State (Preserved Across Compaction)\\n" + "\\n".join(lines))
+        if self._snapshot_hint:
+            sections.append(f"## Snapshot Status\\n{self._snapshot_hint}")
+        self.messages[1]["content"] = "\\n\\n---\\n".join(sections)
+
+    async def _sync_manifest(self) -> None:
+        payload = json.dumps(
+            {"deliverables": self.manifest_deliverables, "instruction_candidates": extract_deliverable_paths(self.instruction_base)},
+            indent=2,
+        )
+        try:
+            await self.session.write_file(self.path(".ple_state/manifest.json"), payload)
+        except Exception:
+            pass
+
+    async def _init_ple_state(self) -> None:
+        self.session.register_finalizer(self.finalize_deliverables)
+        probe_script = (
+            "import importlib, json, os, shutil\\n"
+            "os.makedirs('.ple_state/tool_outputs', exist_ok=True)\\n"
+            "os.makedirs('.ple_snapshots/best_valid', exist_ok=True)\\n"
+            "os.makedirs('.ple_snapshots/best_feasible', exist_ok=True)\\n"
+            "mods = ['openpyxl','pandas','numpy','scipy','ortools','cvxpy','pyomo','ezdxf','ifcopenshell','trimesh','shapely','docx','pypdf','fitz','PIL','matplotlib']\\n"
+            "bins = ['libreoffice','soffice','pdftoppm','pdftotext','tesseract']\\n"
+            "print('CAPABILITIES:' + json.dumps({'python_libs': [m for m in mods if importlib.util.find_spec(m) is not None], 'bins': [b for b in bins if shutil.which(b)]}))\\n"
+        )
+        try:
+            _, out, _ = await self.session.exec(f"python3 -c {shlex.quote(probe_script)}", 20)
+            for line in (out or "").splitlines():
+                if line.startswith("CAPABILITIES:"):
+                    caps = json.loads(line.split(":", 1)[1])
+                    libs = ", ".join(caps.get("python_libs") or []) or "stdlib only"
+                    bins = ", ".join(caps.get("bins") or []) or "none"
+                    self.capability_summary = f"- Python libs: {libs}\\n- CLI utilities: {bins}"
+                    break
+            await self.session.write_file(self.path(".ple_state/ple_snap.py"), SNAPSHOT_HELPER_PY)
+            await self.session.write_file(self.path(".ple_state/render_view.py"), RENDER_VIEW_HELPER_PY)
+            await self._sync_manifest()
+        except Exception:
+            pass
+        self._refresh_pinned_message()
+
+    async def spill_output(self, text: str, label: str = "tool") -> str:
+        if len(text) <= TOOL_RESULT_CHARS:
+            return text
+        self.spill_seq += 1
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("_")[:48] or "tool"
+        fname = f"{self.spill_seq:04d}_{safe}.txt"
+        spill_path = f"{SPILL_DIR}/{fname}"
+        try:
+            await self.session.write_file(spill_path, text)
+        except Exception:
+            spill_path = f"{SPILL_FALLBACK_DIR}/{fname}"
+            try:
+                await self.session.write_file(self.path(spill_path), text)
+            except Exception:
+                return clip(text)
+        lines = text.count("\\n") + 1
+        return f"[Full output ({len(text)} chars, {lines} lines) saved to {spill_path} — read slices via bash/read_file if needed]\\n" + clip(text, TOOL_RESULT_CHARS)
+
+    async def save_snapshot(self, label: str = "best_valid") -> str:
+        await self._sync_manifest()
+        try:
+            _, out, _ = await self.session.exec(f"python3 .ple_state/ple_snap.py save {shlex.quote(label)}", 20)
+            self._snapshot_hint = f"{label}: {(out or '').strip()[:200]}"
+            self._refresh_pinned_message()
+            return (out or "").strip()
+        except Exception as exc:
+            return f"snapshot save failed: {exc}"
+
+    async def finalize_deliverables(self) -> str:
+        await self._sync_manifest()
+        try:
+            _, out, _ = await self.session.exec("python3 .ple_state/ple_snap.py status", 10)
+            return (out or "").strip()[:300]
+        except Exception:
+            return ""
 
     async def discover_mcp(self) -> str:
         if not self.session.mcp_servers:
@@ -2055,31 +2467,65 @@ class Agent:
             await asyncio.sleep(wait)
 
     async def compact(self, force: bool = False) -> bool:
+        assistant_idxs = [n for n, m in enumerate(self.messages) if m.get("role") == "assistant"]
+        cutoff = assistant_idxs[-IMAGE_PRUNE_TURNS] if len(assistant_idxs) > IMAGE_PRUNE_TURNS else 2
+        pruned_imgs = 0
+        for idx in range(2, min(cutoff, len(self.messages))):
+            m = self.messages[idx]
+            if m.get("role") == "user" and isinstance(m.get("content"), list):
+                new_parts, changed = [], False
+                for part in m["content"]:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        new_parts.append({"type": "text", "text": "[prior rendered image pruned to save context]"})
+                        changed = True
+                        pruned_imgs += 1
+                    else:
+                        new_parts.append(part)
+                if changed:
+                    m["content"] = new_parts
         results = [(i, m) for i, m in enumerate(self.messages) if m.get("role") == "tool"]
         target = results if force else results[:-KEEP_RECENT_RESULTS]
         cuts = 0
         for _, m in target:
-            c = str(m.get("content", ""))
-            if len(c) > 600:
+            c = m.get("content", "")
+            if isinstance(c, str) and len(c) > 600:
                 m["content"] = c[:400] + "\\n[... removed to save context; run the tool again if needed ...]"
                 cuts += 1
-        if cuts:
-            await self.session.log(f"context: cut {cuts} old tool results")
+        if cuts or pruned_imgs:
+            await self.session.log(f"context: cut {cuts} old tool results, pruned {pruned_imgs} images")
+            self._refresh_pinned_message()
             return True
         return False
 
     async def _pin_state(self, args: dict[str, Any]) -> str:
-        for key in ("objective", "units_and_codes", "parameters", "deliverables", "decisions"):
+        for key in ("objective", "task_type", "units_and_codes", "parameters", "deliverables", "decisions", "precedence", "facts_register", "checklist"):
             val = args.get(key)
             if isinstance(val, str) and val.strip():
                 self.pinned_state[key] = val.strip()
-        lines = [f"- **{k}**: {v}" for k, v in self.pinned_state.items() if v]
-        if len(self.messages) >= 2 and lines:
-            self.messages[1]["content"] = (
-                f"{self.instruction_base}\\n\\n---\\n## Pinned Engineering State (Preserved Across Compaction)\\n"
-                + "\\n".join(lines)
-            )
+        deliv = str(args.get("deliverables") or "")
+        if deliv.strip():
+            for item in re.split(r"[\\n,;]+", deliv):
+                c = self._normalize_rel_path(item)
+                if c and c not in self.manifest_deliverables:
+                    self.manifest_deliverables.append(c)
+        try:
+            for key, rel in (("precedence", ".ple_state/precedence.md"), ("facts_register", ".ple_state/facts_register.json"), ("checklist", ".ple_state/checklist.json")):
+                v = str(args.get(key) or "").strip()
+                if v:
+                    await self.session.write_file(self.path(rel), v + "\\n")
+            await self._sync_manifest()
+        except Exception:
+            pass
+        self._refresh_pinned_message()
         return "pinned engineering state updated (" + ", ".join(self.pinned_state.keys()) + ")"
+
+    async def _attach_image_if_valid(self, label: str, image_path: str) -> None:
+        try:
+            data = await self.session.read_file(self.path(image_path))
+            if data and len(data) <= MAX_IMAGE_BYTES:
+                self.pending_images.append((label, "data:image/png;base64," + base64.b64encode(data).decode("ascii")))
+        except Exception:
+            pass
 
     async def _inspect_artifact(self, args: dict[str, Any]) -> str:
         path = str(args["path"])
@@ -2087,6 +2533,14 @@ class Agent:
         max_rows = max(1, min(int(args.get("max_rows", 25) or 25), 100))
         max_pages = max(1, min(int(args.get("max_pages", 10) or 10), 40))
         resolved = self.path(path)
+        if bool(args.get("render_visual")):
+            try:
+                _, rout, _ = await self.session.exec(f"python3 .ple_state/render_view.py {shlex.quote(resolved)} 1", 30)
+                m = re.search(r"\\[IMAGE_ARTIFACT:([^\\]]+)\\]", rout or "")
+                if m:
+                    await self._attach_image_if_valid(path, m.group(1).strip())
+            except Exception:
+                pass
         if ext == ".pdf" or ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}:
             qpath = shlex.quote(resolved)
             cmd = (
@@ -2095,7 +2549,7 @@ class Agent:
                 else f"tesseract {qpath} stdout 2>/dev/null || identify {qpath} 2>/dev/null || file {qpath}"
             )
             _, out, _ = await self.session.exec(cmd, 60)
-            return clip(out or "(no output)")
+            return out or "(no output)"
         data = await self.session.read_file(resolved)
         if ext in {".xlsx", ".xlsm"}:
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -2126,50 +2580,85 @@ class Agent:
                                 cells.append(f"{c.attrib.get('r', '')}:{val}")
                         if cells:
                             out.append(" | ".join(cells))
-                return clip("\\n".join(out))
+                return "\\n".join(out)
         if ext == ".zip":
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
                 return "\\n".join(f"- {i.filename} ({i.file_size}B)" for i in zf.infolist()[:120])
         if ext in {".csv", ".tsv"}:
             rows = list(csv.reader(io.StringIO(data.decode("utf-8", "replace")), delimiter="\\t" if ext == ".tsv" else ","))
             return "\\n".join(" | ".join(r[:20]) for r in rows[: max_rows + 1])
-        return clip(data.decode("utf-8", "replace"))
+        return data.decode("utf-8", "replace")
 
     async def _verify_deliverables_gate(self) -> str:
-        paths_json = json.dumps(self.written_paths)
+        tracked = list(dict.fromkeys(self.written_paths + self.manifest_deliverables))
+        paths_json = json.dumps(tracked)
         py_check = (
-            f"import json, os; tracked = {paths_json}; "
-            "rows, symlinks = [], []; "
-            "for r, ds, fs in os.walk('.'): "
-            "  ds[:] = [d for d in sorted(ds) if not d.startswith('.')]; "
-            "  for fn in sorted(fs): "
-            "    if fn.startswith('.'): continue; "
-            "    p = os.path.relpath(os.path.join(r, fn), '.'); "
-            "    rows.append(f'{p}: {os.path.getsize(p) if os.path.exists(p) else -1}B' + (' [SYMLINK]' if os.path.islink(p) else ' [regular]')); "
-            "    if os.path.islink(p): symlinks.append(p); "
-            "missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]; "
-            "print('FILES:\\n' + ('\\n'.join(rows[:60]) or '(none)')); print('TRACKED_ISSUES:', json.dumps(missing)); print('SYMLINKS:', json.dumps(symlinks))"
+            "import json, os, subprocess, sys, zipfile, xml.etree.ElementTree as ET\\n"
+            f"tracked = {paths_json}\\n"
+            "rows, symlinks, format_errors = [], [], []\\n"
+            "ERR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!')\\n"
+            "max_m = 0.0\\n"
+            "for r, ds, fs in os.walk('.'):\\n"
+            "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'ple_tool_outputs']\\n"
+            "  for fn in sorted(fs):\\n"
+            "    if fn.startswith('.'): continue\\n"
+            "    p = os.path.relpath(os.path.join(r, fn), '.')\\n"
+            "    link = os.path.islink(p)\\n"
+            "    sz = os.path.getsize(p) if os.path.exists(p) else -1\\n"
+            "    rows.append(f'{p}: {sz}B' + (' [SYMLINK]' if link else ' [regular]'))\\n"
+            "    if link: symlinks.append(p)\\n"
+            "    elif sz > 0:\\n"
+            "      max_m = max(max_m, os.path.getmtime(p))\\n"
+            "      ext = os.path.splitext(p)[1].lower()\\n"
+            "      try:\\n"
+            "        if ext == '.json': json.load(open(p, encoding='utf-8'))\\n"
+            "        elif ext in ('.xlsx', '.xlsm'):\\n"
+            "          with zipfile.ZipFile(p) as zf:\\n"
+            "            for sn in [n for n in zf.namelist() if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]:\\n"
+            "              for el in ET.fromstring(zf.read(sn)).iter():\\n"
+            "                if el.tag.endswith('}v') and el.text and el.text.strip() in ERR_TOKENS: format_errors.append(f'{p}:{el.text.strip()}')\\n"
+            "        elif ext == '.pdf' and not open(p,'rb').read(16).startswith(b'%PDF-'): format_errors.append(f'{p}:bad_pdf')\\n"
+            "      except Exception as e: format_errors.append(f'{p}:{e}')\\n"
+            "missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]\\n"
+            "vp = 'not_present'\\n"
+            "if os.path.isfile('.ple_state/verify.py'):\\n"
+            "  vm = os.path.getmtime('.ple_state/verify.py')\\n"
+            "  res = subprocess.run([sys.executable, '.ple_state/verify.py'], capture_output=True, text=True, timeout=30)\\n"
+            "  vp = 'pass' if res.returncode == 0 else f'fail({res.returncode})'\\n"
+            "  if vm < max_m and res.returncode != 0: vp += ':stale'\\n"
+            "ok = not missing and not symlinks and not format_errors and vp in ('not_present', 'pass')\\n"
+            "print('FILES:\\n' + ('\\n'.join(rows[:60]) or '(none)'))\\n"
+            "print('TRACKED_ISSUES:', json.dumps(missing)); print('SYMLINKS:', json.dumps(symlinks))\\n"
+            "print('FORMAT_ERRORS:', json.dumps(format_errors)); print('VERIFY_PY:', vp); print('GATE_PASS:', json.dumps(ok))\\n"
         )
-        code, out, _ = await self.session.exec(f"python3 -c {shlex.quote(py_check)}", 30)
+        code, out, _ = await self.session.exec(f"python3 -c {shlex.quote(py_check)}", 45)
+        passed = False
+        for line in (out or "").splitlines():
+            if line.startswith("GATE_PASS:"):
+                passed = line.split(":", 1)[1].strip() == "true"
+        self._last_gate_passed = passed
+        if passed:
+            await self.save_snapshot("best_feasible" if "VERIFY_PY: pass" in (out or "") else "best_valid")
         return clip(f"exit {code}\\n{out}", 6000)
 
     async def run_tool(self, name: str, args: dict[str, Any]) -> str:
         try:
+            raw_out = ""
             if name == "bash":
                 code, out, timed_out = await self.session.exec(str(args["command"]), int(args.get("timeout_sec", ${c.execTimeoutSec})))
-                return clip(f"exit {code}{' (timed out)' if timed_out else ''}\\n{out}")
-            if name == "read_file":
+                raw_out = f"exit {code}{' (timed out)' if timed_out else ''}\\n{out}"
+            elif name == "read_file":
                 data = await self.session.read_file(self.path(str(args["path"])))
                 if b"\\0" in data[:8192]:
                     return f"{args['path']} is binary ({len(data)} bytes); call inspect_artifact(path=...) or bash."
-                return clip(data.decode("utf-8", "replace"))
-            if name == "write_file":
+                raw_out = data.decode("utf-8", "replace")
+            elif name == "write_file":
                 p = str(args["path"])
                 size = await self.session.write_file(self.path(p), str(args["content"]), append=bool(args.get("append", False)))
-                if p not in self.written_paths:
-                    self.written_paths.append(p)
+                self._track_deliverable_path(p)
+                await self._sync_manifest()
                 return f"{p} now holds {size} bytes"
-            if name == "edit_file":
+            elif name == "edit_file":
                 p = str(args["path"])
                 target = self.path(p)
                 text = (await self.session.read_file(target)).decode("utf-8", "replace")
@@ -2181,25 +2670,27 @@ class Agent:
                 if cnt > 1 and not replace_all:
                     return f"error: old_text occurs {cnt} times in {p}; set replace_all or add context"
                 await self.session.write_file(target, text.replace(old, new, -1 if replace_all else 1))
-                if p not in self.written_paths:
-                    self.written_paths.append(p)
+                self._track_deliverable_path(p)
+                await self._sync_manifest()
                 return f"replaced {cnt if replace_all else 1} occurrence(s) in {p}"
-            if name == "inspect_artifact":
-                return await self._inspect_artifact(args)
-            if name == "pin_state":
+            elif name == "inspect_artifact":
+                raw_out = await self._inspect_artifact(args)
+            elif name == "pin_state":
                 return await self._pin_state(args)
-            if name in self.mcp:
+            elif name in self.mcp:
                 sn, tn = self.mcp[name]
-                res = await self.session.mcp_call(sn, tn, args)
-                return clip(json.dumps(res, indent=2))
-            if name == "mcp_find":
+                raw_out = json.dumps(await self.session.mcp_call(sn, tn, args), indent=2)
+            elif name == "mcp_find":
                 q = str(args.get("query", "")).lower()
                 matches = [{"server": sn, "name": t.get("name"), "schema": t.get("inputSchema")} for sn, t in self.catalog if q in json.dumps(t).lower()]
-                return clip(json.dumps(matches[:15], indent=2))
-            if name == "mcp_call":
-                res = await self.session.mcp_call(str(args["server"]), str(args["name"]), dict(args.get("arguments") or {}))
-                return clip(json.dumps(res, indent=2))
-            return f"unknown tool: {name}"
+                raw_out = json.dumps(matches[:15], indent=2)
+            elif name == "mcp_call":
+                raw_out = json.dumps(await self.session.mcp_call(str(args["server"]), str(args["name"]), dict(args.get("arguments") or {})), indent=2)
+            else:
+                return f"unknown tool: {name}"
+            for img_match in re.finditer(r"\\[IMAGE_ARTIFACT:([^\\]]+)\\]", raw_out or ""):
+                await self._attach_image_if_valid(img_match.group(1).strip(), img_match.group(1).strip())
+            return await self.spill_output(raw_out, name)
         except Exception as exc:
             return clip(f"tool error ({type(exc).__name__}): {exc}")
 
@@ -2207,10 +2698,12 @@ class Agent:
         mcp_note = await self.discover_mcp()
         minutes = max(1, round((self.session.timeout_sec or ${c.agentTimeoutSec}) / 60))
         self.instruction_base = self.session.instruction
+        self.manifest_deliverables = []
         self.messages = [
             {"role": "system", "content": SYSTEM.format(workdir=self.session.workdir, mcp=mcp_note, minutes=minutes)},
             {"role": "user", "content": self.instruction_base},
         ]
+        await self._init_ple_state()
         while True:
             left = self.deadline - asyncio.get_running_loop().time()
             if left <= self.finish_margin:
@@ -2224,7 +2717,9 @@ class Agent:
                 out_t = int(getattr(usage, "completion_tokens", 0) or 0)
                 self.prompt_tokens = in_t
                 await self.session.usage(MODEL, in_t, out_t)
-            msg = resp.choices[0].message
+            choice = resp.choices[0]
+            msg = choice.message
+            finish_reason = getattr(choice, "finish_reason", None)
             tool_calls = list(getattr(msg, "tool_calls", None) or [])
             assistant_entry: dict[str, Any] = {"role": "assistant", "content": getattr(msg, "content", "") or ""}
             if tool_calls:
@@ -2234,29 +2729,84 @@ class Agent:
                 ]
             self.messages.append(assistant_entry)
             if not tool_calls:
-                if self.verify_round < VERIFY_PASSES and left > self.finish_margin + 90:
+                must_check = self.verify_round < VERIFY_PASSES or not self._last_gate_passed
+                if must_check and self.gate_retries < MAX_GATE_RETRIES and left > self.finish_margin + 30:
                     self.verify_round += 1
                     self.effort_tier = "solve"
                     fs_report = await self._verify_deliverables_gate()
-                    self.messages.append({
-                        "role": "user",
-                        "content": f"Independent Verification Gate ({self.verify_round}/{VERIFY_PASSES}):\\n{fs_report}\\n\\nVerify regular files (no symlinks), Python unit/code-clause checks, and readable binary deliverables before replying.",
-                    })
-                    continue
+                    if not self._last_gate_passed or self.verify_round <= VERIFY_PASSES:
+                        if not self._last_gate_passed:
+                            self.gate_retries += 1
+                            hdr = f"Pre-Exit Verification Gate FAILED ({self.gate_retries}/{MAX_GATE_RETRIES}):"
+                        else:
+                            hdr = f"Independent Verification Gate ({self.verify_round}/{VERIFY_PASSES}):"
+                        self.messages.append({
+                            "role": "user",
+                            "content": f"{hdr}\\n{fs_report}\\n\\nVerify regular files (no symlinks), zero Excel formula errors, and .ple_state/verify.py before replying.",
+                        })
+                        continue
                 return visible(assistant_entry["content"])
             executed: list[tuple[str, dict[str, Any]]] = []
+            stagnation_hints: list[str] = []
+            mutated = False
             for tc in tool_calls:
                 try:
                     args = json.loads(tc.function.arguments or "{}")
-                except json.JSONDecodeError as exc:
+                    if not isinstance(args, dict):
+                        raise ValueError("arguments must be a JSON object")
+                except Exception as exc:
                     out = f"error: invalid JSON arguments ({exc})"
+                    if finish_reason == "length":
+                        out += " Truncated Tool-Call Guard: hit output token limit; write files in smaller parts or via Python scripts in bash."
                 else:
                     executed.append((tc.function.name, args))
                     out = await self.run_tool(tc.function.name, args)
+                    if tc.function.name in ("write_file", "edit_file") and not out.startswith("error:"):
+                        mutated = True
+                    elif tc.function.name == "bash" and not self._is_readonly_bash(str(args.get("command", ""))) and out.startswith("exit 0"):
+                        mutated = True
+                    sig = normalize_error_signature(tc.function.name, args, out)
+                    if sig:
+                        self.error_counts[sig] = self.error_counts.get(sig, 0) + 1
+                        if self.error_counts[sig] >= MAX_REPEAT_FAILURES:
+                            stagnation_hints.append(f"Repeat-failure guard triggered for {tc.function.name}. Switch strategy or inspect .ple_state/precedence.md.")
                 left_min = max(0, int((self.deadline - asyncio.get_running_loop().time()) // 60))
                 self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": f"{out}\\n[{left_min}m left]"})
+            if mutated:
+                self.turns_since_mutation = 0
+                self._last_gate_passed = False
+            else:
+                self.turns_since_mutation += 1
+            if self.turns_since_mutation >= MAX_STAGNATION_TURNS:
+                self.turns_since_mutation = 0
+                stagnation_hints.append("Stagnation guard: write or update a baseline deliverable at its required path and save a snapshot.")
+            if self.pending_images:
+                img_parts: list[dict[str, Any]] = [{"type": "text", "text": "Visual inspection render(s): " + ", ".join(lbl for lbl, _ in self.pending_images)}]
+                for _, data_url in self.pending_images:
+                    img_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                self.messages.append({"role": "user", "content": img_parts})
+                self.pending_images.clear()
+            if stagnation_hints:
+                self.messages.append({"role": "user", "content": "\\n".join(stagnation_hints)})
             self._update_effort_tier(executed)
 
+        if self.manifest_deliverables or self.written_paths:
+            gate_report = await self._verify_deliverables_gate()
+            if not self._last_gate_passed and (self.deadline - asyncio.get_running_loop().time()) > 25:
+                self.messages.append({"role": "user", "content": f"Time limit nearly reached; final tool turn to write or restore deliverables:\\n{gate_report}"})
+                try:
+                    flush = await self._create(self.messages, "auto")
+                    fmsg = flush.choices[0].message
+                    ftcs = list(getattr(fmsg, "tool_calls", None) or [])
+                    if ftcs:
+                        self.messages.append({"role": "assistant", "content": getattr(fmsg, "content", "") or "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}} for tc in ftcs]})
+                        for tc in ftcs:
+                            fargs = json.loads(tc.function.arguments or "{}")
+                            fout = await self.run_tool(tc.function.name, fargs)
+                            self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": fout})
+                        await self.finalize_deliverables()
+                except Exception:
+                    pass
         self.messages.append({"role": "user", "content": "Time limit nearly reached. Provide a concise final summary of the deliverables written so far without calling any tool."})
         resp = await self._create(self.messages, "none")
         return visible((resp.choices[0].message.content or "") if resp.choices else "")

@@ -43,11 +43,13 @@ import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import sys
 import time
 from typing import Any
 import urllib.parse
+import zipfile
 
 from websockets.asyncio.server import serve as _ws_serve
 from websockets.exceptions import ConnectionClosed
@@ -106,6 +108,11 @@ class Session:
     self._ids = itertools.count(1)
     self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
     self._lock = asyncio.Lock()
+    self._finalizer: Any = None
+
+  def register_finalizer(self, fn: Any) -> None:
+    """Registers an async finalizer callback invoked before `done`."""
+    self._finalizer = fn
 
   def time_left(self) -> float | None:
     """Returns remaining seconds before the task deadline, or `None`."""
@@ -547,6 +554,119 @@ def mcp_allows(url: str, servers: list[dict[str, Any]]) -> bool:
   return False
 
 
+def _is_valid_deliverable_file(file_path: str) -> bool:
+  """Returns True if `file_path` is a non-empty regular file passing open-checks."""
+  if not os.path.isfile(file_path) or os.path.islink(file_path):
+    return False
+  try:
+    if os.path.getsize(file_path) <= 0:
+      return False
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".json":
+      with open(file_path, "r", encoding="utf-8") as fh:
+        json.load(fh)
+    elif ext in (".xlsx", ".xlsm", ".docx", ".zip"):
+      with zipfile.ZipFile(file_path, "r") as zf:
+        names = set(zf.namelist())
+        if ext == ".docx" and "word/document.xml" not in names:
+          return False
+        if ext in (".xlsx", ".xlsm") and not any(
+            n.startswith("xl/worksheets/sheet") for n in names
+        ):
+          return False
+    elif ext == ".pdf":
+      with open(file_path, "rb") as fh:
+        head = fh.read(16)
+      if not head.startswith(b"%PDF-"):
+        return False
+    elif ext == ".ifc":
+      with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+        if "ISO-10303-21" not in fh.read(2048):
+          return False
+    elif ext == ".dxf":
+      with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+        text = fh.read(200_000)
+        if "SECTION" not in text and "EOF" not in text:
+          return False
+    return True
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+
+
+def verify_and_restore_local(workdir: str) -> str:
+  """Verifies manifest deliverables in `workdir` and restores snapshots if needed."""
+  if not workdir or not os.path.isdir(workdir):
+    return ""
+  base = os.path.realpath(workdir)
+  manifest_path = os.path.join(base, ".ple_state", "manifest.json")
+  if not os.path.isfile(manifest_path):
+    return ""
+  try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+      manifest = json.load(fh)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return ""
+  deliverables = manifest.get("deliverables")
+  if not isinstance(deliverables, list) or not deliverables:
+    return ""
+  restored: list[str] = []
+  missing: list[str] = []
+  for rel in deliverables:
+    if not isinstance(rel, str) or not rel.strip():
+      continue
+    clean_rel = rel.lstrip("/")
+    if clean_rel.startswith("app/"):
+      clean_rel = clean_rel[4:]
+    target = os.path.realpath(os.path.join(base, clean_rel))
+    if target != base and not target.startswith(base + os.sep):
+      continue
+    if _is_valid_deliverable_file(target):
+      continue
+    recovered = False
+    for snap_label in ("best_feasible", "best_valid"):
+      snap_src = os.path.realpath(
+          os.path.join(base, ".ple_snapshots", snap_label, clean_rel)
+      )
+      if (
+          snap_src.startswith(base + os.sep)
+          and _is_valid_deliverable_file(snap_src)
+      ):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.islink(target):
+          os.unlink(target)
+        shutil.copyfile(snap_src, target)
+        restored.append(f"{clean_rel}<-{snap_label}")
+        recovered = True
+        break
+    if not recovered:
+      missing.append(clean_rel)
+  notes = []
+  if restored:
+    notes.append("restored from snapshot: " + ", ".join(restored))
+  if missing:
+    notes.append("unverified/missing deliverables: " + ", ".join(missing))
+  return "; ".join(notes)
+
+
+async def _run_finalizer(session: Session, timeout: float = 4.0) -> str:
+  """Runs the deterministic finalizer hook or local snapshot recovery."""
+  note = ""
+  if session._finalizer is not None and not session.cancelled.is_set():  # pylint: disable=protected-access
+    try:
+      res = await asyncio.wait_for(session._finalizer(), timeout=timeout)  # pylint: disable=protected-access
+      if isinstance(res, str) and res.strip():
+        note = res.strip()
+    except Exception:  # pylint: disable=broad-exception-caught
+      pass
+  if not note:
+    local_note = verify_and_restore_local(session.workdir)
+    if local_note:
+      note = local_note
+  if note and not session.cancelled.is_set():
+    await session.log(f"finalizer: {note}")
+  return note
+
+
 async def _session(ws: Any, handler: Any) -> None:
   """Handles a single evaluator WebSocket connection from `task` to `done`.
 
@@ -589,13 +709,17 @@ async def _session(ws: Any, handler: Any) -> None:
     )
     if exc is None:
       answer = work.result()
+      fin_note = await _run_finalizer(session, timeout=4.0)
+      base_msg = (
+          answer
+          if isinstance(answer, str) and answer
+          else session.final_message
+      )
+      if fin_note:
+        base_msg = f"{base_msg}\n[Finalizer: {fin_note}]".strip()
       await session.send({
           "type": "done",
-          "final_message": _final(
-              answer
-              if isinstance(answer, str) and answer
-              else session.final_message
-          ),
+          "final_message": _final(base_msg),
       })
     elif not isinstance(exc, Cancelled):
       print(
@@ -606,13 +730,19 @@ async def _session(ws: Any, handler: Any) -> None:
       if session.final_message:
         # a summary written before the failure still reaches the graders, who
         # read the final message
+        fin_note = await _run_finalizer(session, timeout=2.0)
+        msg = (
+            f"{session.final_message}\n[Finalizer: {fin_note}]".strip()
+            if fin_note
+            else session.final_message
+        )
         await session.log(
             f"harness error after its summary: {type(exc).__name__}: {exc}"[
                 :2000
             ]
         )
         await session.send(
-            {"type": "done", "final_message": _final(session.final_message)}
+            {"type": "done", "final_message": _final(msg)}
         )
       else:
         await session.send(
@@ -630,14 +760,18 @@ async def _session(ws: Any, handler: Any) -> None:
           if work.done() and not work.cancelled() and work.exception() is None
           else None
       )
+      fin_note = await _run_finalizer(session, timeout=1.5)
       final = (
           answer
           if isinstance(answer, str) and answer
           else session.final_message
       )
+      base_final = final or "(stopped: time is up)"
+      if fin_note:
+        base_final = f"{base_final}\n[Finalizer: {fin_note}]".strip()
       await session.send({
           "type": "done",
-          "final_message": _final(final or "(stopped: time is up)"),
+          "final_message": _final(base_final),
       })
   except ConnectionClosed:
     pass

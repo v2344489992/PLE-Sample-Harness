@@ -29,7 +29,9 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import base64
 import csv
+import hashlib
 import io
 import json
 import os
@@ -59,6 +61,7 @@ DYNAMIC_EFFORT = os.environ.get("DYNAMIC_EFFORT", "1") != "0"
 EXPLORE_EFFORT = os.environ.get("EXPLORE_EFFORT", "medium")
 # Independent code-gated verification passes before accepting final summary.
 VERIFY_PASSES = int(os.environ.get("VERIFY_PASSES", "1"))
+MAX_GATE_RETRIES = int(os.environ.get("MAX_GATE_RETRIES", "4"))
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
 # /v1/responses if /v1/chat/completions returns a 400 directing them there.
@@ -71,12 +74,19 @@ RESPONSES_ONLY = re.compile(
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = 30_000
+SPILL_DIR = "/tmp/ple_tool_outputs"
+SPILL_FALLBACK_DIR = ".ple_state/tool_outputs"
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
+IMAGE_PRUNE_TURNS = 4
+MAX_REPEAT_FAILURES = 3
+MAX_STAGNATION_TURNS = 8
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in tools included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
+FINISH_RESERVE_SEC = 60
 RETRY_WAITS = (5, 15, 30, 60, 120)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
@@ -132,6 +142,197 @@ DELTA_FIELDS = {
     "reasoning_content",
     "reasoning",
 }
+INTERNAL_PREFIXES = (".ple_state/", ".ple_snapshots/", "ple_tool_outputs/")
+
+SNAPSHOT_HELPER_PY = '''#!/usr/bin/env python3
+import json, os, shutil, sys, zipfile
+
+ROOT = os.path.realpath(".")
+MANIFEST = os.path.join(ROOT, ".ple_state", "manifest.json")
+SNAP_ROOT = os.path.join(ROOT, ".ple_snapshots")
+
+def is_valid(p):
+    if not os.path.isfile(p) or os.path.islink(p) or os.path.getsize(p) <= 0:
+        return False
+    ext = os.path.splitext(p)[1].lower()
+    try:
+        if ext == ".json":
+            json.load(open(p, "r", encoding="utf-8"))
+        elif ext in (".xlsx", ".xlsm", ".docx", ".zip"):
+            with zipfile.ZipFile(p, "r") as zf:
+                names = set(zf.namelist())
+                if ext == ".docx" and "word/document.xml" not in names:
+                    return False
+                if ext in (".xlsx", ".xlsm") and not any(n.startswith("xl/worksheets/sheet") for n in names):
+                    return False
+        elif ext == ".pdf":
+            with open(p, "rb") as fh:
+                if not fh.read(16).startswith(b"%PDF-"):
+                    return False
+        return True
+    except Exception:
+        return False
+
+def load_deliverables():
+    if not os.path.isfile(MANIFEST):
+        return []
+    try:
+        data = json.load(open(MANIFEST, "r", encoding="utf-8"))
+        return [d for d in data.get("deliverables", []) if isinstance(d, str) and d.strip()]
+    except Exception:
+        return []
+
+def clean_rel(p):
+    p = p.lstrip("/")
+    return p[4:] if p.startswith("app/") else p
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+label = sys.argv[2] if len(sys.argv) > 2 else "best_valid"
+if label not in ("best_valid", "best_feasible"):
+    label = "best_valid"
+
+if cmd == "save":
+    saved = []
+    for rel in load_deliverables():
+        c = clean_rel(rel)
+        src = os.path.realpath(os.path.join(ROOT, c))
+        if not src.startswith(ROOT + os.sep) or not is_valid(src):
+            continue
+        dst = os.path.realpath(os.path.join(SNAP_ROOT, label, c))
+        if not dst.startswith(SNAP_ROOT + os.sep):
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copyfile(src, dst)
+        saved.append(c)
+    print(json.dumps({"action": "save", "label": label, "saved": saved}))
+elif cmd == "restore":
+    restored = []
+    for rel in load_deliverables():
+        c = clean_rel(rel)
+        src = os.path.realpath(os.path.join(SNAP_ROOT, label, c))
+        dst = os.path.realpath(os.path.join(ROOT, c))
+        if not src.startswith(SNAP_ROOT + os.sep) or not dst.startswith(ROOT + os.sep):
+            continue
+        if is_valid(src):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(dst):
+                os.unlink(dst)
+            shutil.copyfile(src, dst)
+            restored.append(c)
+    print(json.dumps({"action": "restore", "label": label, "restored": restored}))
+else:
+    info = {}
+    for lbl in ("best_feasible", "best_valid"):
+        base = os.path.join(SNAP_ROOT, lbl)
+        found = []
+        if os.path.isdir(base):
+            for r, _, fs in os.walk(base):
+                for fn in sorted(fs):
+                    found.append(os.path.relpath(os.path.join(r, fn), base))
+        info[lbl] = found
+    print(json.dumps(info))
+'''
+
+RENDER_VIEW_HELPER_PY = '''#!/usr/bin/env python3
+import os, shutil, subprocess, sys
+
+if len(sys.argv) < 2:
+    print("error: usage render_view.py <path> [page]", file=sys.stderr)
+    sys.exit(2)
+
+src = sys.argv[1]
+page = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+if not os.path.isfile(src):
+    print(f"error: file not found: {src}", file=sys.stderr)
+    sys.exit(1)
+
+ext = os.path.splitext(src)[1].lower()
+out_dir = "/tmp/ple_renders"
+try:
+    os.makedirs(out_dir, exist_ok=True)
+    probe = os.path.join(out_dir, ".write_test")
+    open(probe, "wb").close()
+    os.unlink(probe)
+except Exception:
+    out_dir = os.path.join(".ple_state", "renders")
+    os.makedirs(out_dir, exist_ok=True)
+
+stem = os.path.basename(src).replace(" ", "_")
+out_png = os.path.join(out_dir, f"{stem}_p{page}.png")
+
+if ext in (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"):
+    if ext == ".png":
+        shutil.copyfile(src, out_png)
+        print(f"[IMAGE_ARTIFACT:{out_png}]")
+        sys.exit(0)
+    try:
+        from PIL import Image
+        Image.open(src).convert("RGB").save(out_png, "PNG")
+        print(f"[IMAGE_ARTIFACT:{out_png}]")
+        sys.exit(0)
+    except Exception:
+        pass
+
+if ext == ".pdf":
+    if shutil.which("pdftoppm"):
+        prefix = os.path.join(out_dir, f"{stem}_ppm")
+        r = subprocess.run(["pdftoppm", "-png", "-r", "150", "-f", str(page), "-l", str(page), src, prefix], capture_output=True)
+        for fn in sorted(os.listdir(out_dir)):
+            if fn.startswith(f"{stem}_ppm") and fn.endswith(".png"):
+                shutil.move(os.path.join(out_dir, fn), out_png)
+                print(f"[IMAGE_ARTIFACT:{out_png}]")
+                sys.exit(0)
+    for mod in ("fitz", "pypdfium2"):
+        try:
+            if mod == "fitz":
+                import fitz
+                doc = fitz.open(src)
+                idx = max(0, min(len(doc) - 1, page - 1))
+                doc[idx].get_pixmap(dpi=150).save(out_png)
+                print(f"[IMAGE_ARTIFACT:{out_png}]")
+                sys.exit(0)
+            else:
+                import pypdfium2 as pdfium
+                pdf = pdfium.PdfDocument(src)
+                idx = max(0, min(len(pdf) - 1, page - 1))
+                pdf[idx].render(scale=2).to_pil().save(out_png)
+                print(f"[IMAGE_ARTIFACT:{out_png}]")
+                sys.exit(0)
+        except Exception:
+            pass
+
+if ext == ".dxf":
+    try:
+        import ezdxf, matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from ezdxf.addons.drawing import RenderContext, Frontend
+        from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
+        doc = ezdxf.readfile(src)
+        fig = plt.figure(figsize=(8, 6), dpi=150)
+        ax = fig.add_axes([0, 0, 1, 1])
+        ctx = RenderContext(doc)
+        Frontend(ctx, MatplotlibBackend(ax)).draw_layout(doc.modelspace(), finalize=True)
+        fig.savefig(out_png, dpi=150)
+        plt.close(fig)
+        print(f"[IMAGE_ARTIFACT:{out_png}]")
+        sys.exit(0)
+    except Exception:
+        pass
+
+try:
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (900, 500), (248, 250, 252))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, 880, 480], outline=(30, 41, 59), width=2)
+    draw.text((40, 40), f"Artifact Preview: {src} ({ext})", fill=(15, 23, 42))
+    img.save(out_png, "PNG")
+    print(f"[IMAGE_ARTIFACT:{out_png}]")
+    sys.exit(0)
+except Exception as exc:
+    print(f"render_view unavailable for {src}: {exc}")
+    sys.exit(1)
+'''
 
 client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
@@ -144,18 +345,18 @@ SYSTEM = """You are an expert engineer working on a task in a Linux container. Y
 starts in {workdir}), read_file, write_file, edit_file, inspect_artifact, and pin_state. The container has no internet access.{mcp}
 
 How to work:
-- Read the whole task, then inspect the files you were given before choosing an approach. Use inspect_artifact for \
-spreadsheets (.xlsx), drawings/CAD/BIM (.pdf, .dxf, .ifc), documents (.docx), or raster schematics instead of guessing.
-- Right after inspecting the inputs, call pin_state to record governing units, design codes/clauses, boundary conditions, \
-and exact deliverable paths. That pinned state stays intact even when older turns are compacted.
-- Work in small, verified steps. Compute numbers with code rather than by hand, and assert unit conversions explicitly.
-- Write each deliverable as a regular file (never a symlink) exactly where, under the name, and in the format the task \
-asks for. Write an early baseline, then refine and verify it.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
-container, so they are real files of that format.
-- Before you finish, reopen every deliverable (via inspect_artifact or bash) and verify file existence, non-empty regular \
-file status, units, tolerances, and governing code clauses.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+- Phase 0 Triage (Turns 1-3): Read the whole task, list input files, inspect structured artifacts (.xlsx, .pdf, .dxf, .ifc, .docx) \
+with inspect_artifact (set render_visual=true when viewing CAD/drawings/schematics), resolve document precedence (note superseding revisions \
+and distractors), and call pin_state immediately to populate .ple_state/ (objective, task_type, units_and_codes, parameters, deliverables, \
+precedence, facts_register, checklist). That state stays pinned across context compaction.
+- Engineering Execution: Work in small, verified steps. Compute all numbers with Python scripts rather than by hand, assert unit conversions \
+explicitly, and write .ple_state/verify.py as a deterministic self-check script covering constraints, cross-file consistency, and tolerances.
+- Deliverable Safety & Snapshots: Write every deliverable as a regular file (never a symlink) at its exact required path and format. Write a \
+minimal valid baseline early, then refine iteratively and checkpoint valid states with `python3 .ple_state/ple_snap.py save best_valid` (or `best_feasible`).
+- Office & Binary Files: Generate .xlsx, .xlsm, .docx, .pdf, .dxf, and .ifc with Python libraries installed in the container (never raw text).
+- Pre-Exit Verification: Before concluding, reopen every deliverable, ensure zero Excel formula errors (#REF!, #DIV/0!, #VALUE!, #NAME?), \
+and run `python3 .ple_state/verify.py` after final edits. The runtime will run a deterministic Pre-Exit Gate and Finalizer.
+- Budget: You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
@@ -253,7 +454,8 @@ TOOLS = [
         "inspect_artifact",
         "Summarize structured engineering artifacts (.xlsx, .xlsm, .docx,"
         " .dxf, .ifc, .pdf, .csv, .json, .zip, or images) without binary"
-        " truncation errors.",
+        " truncation errors. Set render_visual=true to inspect rasterized"
+        " drawings/schematics/PDF pages visually.",
         ["path"],
         path={"type": "string"},
         max_pages={
@@ -264,18 +466,29 @@ TOOLS = [
             "type": "integer",
             "description": "Maximum rows per sheet/table (default 25).",
         },
+        render_visual={
+            "type": "boolean",
+            "description": (
+                "If true, render image/PDF page/DXF to PNG and attach as"
+                " visual input."
+            ),
+        },
     ),
     tool(
         "pin_state",
-        "Pin governing engineering requirements, units, code clauses,"
-        " parameters, and deliverable paths so they are never lost during"
-        " context compaction.",
+        "Pin governing engineering requirements, document precedence, verified"
+        " facts, checklist, and deliverable paths into .ple_state/ so they are"
+        " never lost during context compaction.",
         [],
         objective={"type": "string"},
+        task_type={"type": "string"},
         units_and_codes={"type": "string"},
         parameters={"type": "string"},
         deliverables={"type": "string"},
         decisions={"type": "string"},
+        precedence={"type": "string"},
+        facts_register={"type": "string"},
+        checklist={"type": "string"},
     ),
 ]
 MCP_TOOLS = [
@@ -297,6 +510,41 @@ MCP_TOOLS = [
         arguments={"type": "object"},
     ),
 ]
+
+
+def extract_deliverable_paths(instruction: str) -> list[str]:
+  """Extracts likely declared deliverable file paths from task text."""
+  exts = (
+      "xlsx|xlsm|xls|docx|pdf|json|csv|tsv|md|txt|py|dxf|ifc|step|stp|stl|"
+      "zip|yaml|yml|html|png"
+  )
+  pattern = re.compile(
+      rf"(?<![\w:/])(?:/app/)?([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.(?:{exts}))(?![\w.])"
+  )
+  found: list[str] = []
+  for match in pattern.finditer(instruction or ""):
+    candidate = match.group(1).lstrip("/")
+    if any(candidate.startswith(pfx) for pfx in INTERNAL_PREFIXES):
+      continue
+    if candidate not in found:
+      found.append(candidate)
+  return found[:24]
+
+
+def normalize_error_signature(tool_name: str, args: dict[str, Any], output: str) -> str | None:
+  """Builds a normalized error signature for repeat-failure stagnation checks."""
+  text = (output or "").strip()
+  is_err = text.startswith("error:")
+  if not is_err and tool_name == "bash":
+    m = re.match(r"exit code\s+(-?\d+)", text)
+    if m and m.group(1) != "0":
+      is_err = True
+  if not is_err:
+    return None
+  norm_args = json.dumps(args, sort_keys=True, ensure_ascii=False)[:300]
+  first_lines = " ".join(ln.strip() for ln in text.splitlines()[:4])
+  sig_body = re.sub(r"\b\d+\b", "#", first_lines)[:180]
+  return hashlib.sha256(f"{tool_name}|{norm_args}|{sig_body}".encode("utf-8")).hexdigest()[:16]
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -524,6 +772,11 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
               "cache_control": {"type": "ephemeral"},
           }],
       }
+    elif isinstance(content, list) and content:
+      parts = [dict(p) if isinstance(p, dict) else p for p in content]
+      if isinstance(parts[-1], dict):
+        parts[-1] = {**parts[-1], "cache_control": {"type": "ephemeral"}}
+      out[i] = {**m, "content": parts}
     else:
       out[i] = {**m, "cache_control": {"type": "ephemeral"}}
   return out
@@ -552,7 +805,20 @@ def response_input(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
           "output": m["content"],
       })
     elif m["role"] != "assistant":
-      items.append({"role": m["role"], "content": m["content"]})
+      content = m["content"]
+      if isinstance(content, list):
+        conv = []
+        for part in content:
+          if not isinstance(part, dict):
+            continue
+          if part.get("type") == "text":
+            conv.append({"type": "input_text", "text": part.get("text", "")})
+          elif part.get("type") == "image_url":
+            url = (part.get("image_url") or {}).get("url")
+            if url:
+              conv.append({"type": "input_image", "image_url": url})
+        content = conv
+      items.append({"role": m["role"], "content": content})
     elif "output_items" in m:
       calls = iter(m.get("tool_calls") or [])
       for item in m["output_items"]:
@@ -866,7 +1132,16 @@ class Agent:
     self.instruction_base = ""
     self.pinned_state: dict[str, str] = {}
     self.written_paths: list[str] = []
+    self.manifest_deliverables: list[str] = []
+    self.capability_summary = ""
     self.verify_round = 0
+    self.gate_retries = 0
+    self._last_gate_passed = True
+    self.error_counts: dict[str, int] = {}
+    self.turns_since_mutation = 0
+    self.pending_images: list[tuple[str, str]] = []
+    self.spill_seq = 0
+    self._snapshot_hint = ""
 
   def active_effort(self, tool_choice: str = "auto") -> dict[str, str]:
     """Returns the reasoning_effort parameter dict for the current turn."""
@@ -900,33 +1175,301 @@ class Agent:
       return
     self.effort_tier = "explore"
 
-  async def _verify_deliverables_gate(self) -> str:
-    """Runs deterministic regular-file and symlink checks in workdir."""
-    paths_json = json.dumps(self.written_paths)
-    py_check = (
-        "import json, os; "
-        f"tracked = {paths_json}; "
-        "rows = []; "
-        "symlinks = []; "
-        "for root, dirs, files in os.walk('.'): "
-        "  dirs[:] = [d for d in sorted(dirs) if not d.startswith('.')]; "
-        "  for fn in sorted(files): "
-        "    if fn.startswith('.'): continue; "
-        "    p = os.path.relpath(os.path.join(root, fn), '.'); "
-        "    is_link = os.path.islink(p); "
-        "    sz = os.path.getsize(p) if os.path.exists(p) else -1; "
-        "    rows.append(f'{p}: {sz}B' + (' [SYMLINK]' if is_link else ' [regular]')); "
-        "    if is_link: symlinks.append(p); "
-        "missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]; "
-        "print('FILES:\\n' + ('\\n'.join(rows[:60]) or '(none)')); "
-        "print('TRACKED_ISSUES:', json.dumps(missing)); "
-        "print('SYMLINKS:', json.dumps(symlinks))"
+  def _normalize_rel_path(self, path: str) -> str | None:
+    raw = (path or "").strip()
+    if not raw:
+      return None
+    base = self.session.workdir.rstrip("/") + "/"
+    if raw.startswith(base):
+      raw = raw[len(base):]
+    elif raw.startswith("/app/"):
+      raw = raw[5:]
+    elif raw.startswith("/"):
+      return None
+    clean = posixpath.normpath(raw.lstrip("./"))
+    if clean.startswith("..") or clean == ".":
+      return None
+    if any(clean == p.rstrip("/") or clean.startswith(p) for p in INTERNAL_PREFIXES):
+      return None
+    return clean
+
+  def _track_deliverable_path(self, path: str) -> None:
+    clean = self._normalize_rel_path(path)
+    if not clean:
+      return
+    if path not in self.written_paths:
+      self.written_paths.append(path)
+    if clean not in self.manifest_deliverables:
+      self.manifest_deliverables.append(clean)
+
+  def _refresh_pinned_message(self) -> None:
+    """Rebuilds `messages[1]` with capability probe and pinned state without mutating `messages[0]`."""
+    if len(self.messages) < 2:
+      return
+    base = self.instruction_base or self.session.instruction
+    sections = [base]
+    if self.capability_summary:
+      sections.append(f"## Sandbox Environment & Capabilities\n{self.capability_summary}")
+    lines = [f"- **{k}**: {v}" for k, v in self.pinned_state.items() if v]
+    if lines:
+      sections.append(
+          "## Pinned Engineering State (Preserved Across Compaction)\n"
+          + "\n".join(lines)
+      )
+    if self._snapshot_hint:
+      sections.append(f"## Snapshot Status\n{self._snapshot_hint}")
+    self.messages[1]["content"] = "\n\n---\n".join(sections)
+
+  async def _sync_manifest(self) -> None:
+    payload = json.dumps(
+        {
+            "deliverables": self.manifest_deliverables,
+            "instruction_candidates": extract_deliverable_paths(self.instruction_base),
+        },
+        indent=2,
     )
     try:
-      res = await self.session.exec(f"python3 -c {shlex.quote(py_check)}", 30)
-      return clip(f"exit code {res['exit_code']}\n{res['output']}", 6000)
+      await self.session.write_file(self.path(".ple_state/manifest.json"), payload)
+    except taskbridge.TaskError:
+      pass
+
+  async def _init_ple_state(self) -> None:
+    """Initializes `.ple_state/`, `.ple_snapshots/`, helpers, and fast library probe."""
+    self.session.register_finalizer(self.finalize_deliverables)
+    candidates = extract_deliverable_paths(self.instruction_base)
+    manifest_init = json.dumps(
+        {"deliverables": self.manifest_deliverables, "instruction_candidates": candidates},
+        indent=2,
+    )
+    probe_script = (
+        "import importlib, json, os, shutil\n"
+        "os.makedirs('.ple_state/tool_outputs', exist_ok=True)\n"
+        "os.makedirs('.ple_snapshots/best_valid', exist_ok=True)\n"
+        "os.makedirs('.ple_snapshots/best_feasible', exist_ok=True)\n"
+        "mods = ['openpyxl','pandas','numpy','scipy','ortools','cvxpy','pyomo',"
+        "'ezdxf','ifcopenshell','trimesh','shapely','docx','pypdf','fitz','PIL','matplotlib']\n"
+        "bins = ['libreoffice','soffice','pdftoppm','pdftotext','tesseract']\n"
+        "avail_mods = [m for m in mods if importlib.util.find_spec(m) is not None]\n"
+        "avail_bins = [b for b in bins if shutil.which(b)]\n"
+        "print('CAPABILITIES:' + json.dumps({'python_libs': avail_mods, 'bins': avail_bins}))\n"
+    )
+    try:
+      res = await self.session.exec(f"python3 -c {shlex.quote(probe_script)}", 20)
+      for line in (res.get("output") or "").splitlines():
+        if line.startswith("CAPABILITIES:"):
+          caps = json.loads(line.split(":", 1)[1])
+          libs = ", ".join(caps.get("python_libs") or []) or "stdlib only"
+          bins = ", ".join(caps.get("bins") or []) or "none"
+          self.capability_summary = f"- Python libs: {libs}\n- CLI utilities: {bins}"
+          break
+      await self.session.write_file(self.path(".ple_state/ple_snap.py"), SNAPSHOT_HELPER_PY)
+      await self.session.write_file(self.path(".ple_state/render_view.py"), RENDER_VIEW_HELPER_PY)
+      await self.session.write_file(self.path(".ple_state/manifest.json"), manifest_init)
+      for rel, tpl in (
+          (".ple_state/precedence.md", "# Document Precedence & Superseding Revisions\n- TBD\n"),
+          (".ple_state/facts_register.json", "{}\n"),
+          (".ple_state/checklist.json", "[]\n"),
+      ):
+        try:
+          await self.session.read_file(self.path(rel))
+        except taskbridge.TaskError:
+          await self.session.write_file(self.path(rel), tpl)
+    except taskbridge.TaskError:
+      pass
+    self._refresh_pinned_message()
+
+  async def spill_output(self, text: str, label: str = "tool") -> str:
+    """Writes oversized (>30k char) tool outputs to disk and returns metadata + preview."""
+    if len(text) <= TOOL_RESULT_CHARS:
+      return text
+    self.spill_seq += 1
+    safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("_")[:48] or "tool"
+    fname = f"{self.spill_seq:04d}_{safe_label}.txt"
+    spill_path = f"{SPILL_DIR}/{fname}"
+    try:
+      await self.session.write_file(spill_path, text)
+    except taskbridge.TaskError:
+      fallback = f"{SPILL_FALLBACK_DIR}/{fname}"
+      try:
+        await self.session.write_file(self.path(fallback), text)
+        spill_path = fallback
+      except taskbridge.TaskError:
+        return clip(text)
+    line_count = text.count("\n") + 1
+    header = (
+        f"[Full output ({len(text)} chars, {line_count} lines) saved to {spill_path}"
+        " — inspect slices via bash/read_file if needed]\n"
+    )
+    return header + clip(text, TOOL_RESULT_CHARS)
+
+  async def save_snapshot(self, label: str = "best_valid") -> str:
+    """Promotes current valid deliverables to `.ple_snapshots/<label>/`."""
+    await self._sync_manifest()
+    try:
+      res = await self.session.exec(
+          f"python3 .ple_state/ple_snap.py save {shlex.quote(label)}", 20
+      )
+      out = (res.get("output") or "").strip()
+      self._snapshot_hint = f"{label}: {out[:200]}"
+      self._refresh_pinned_message()
+      return out
     except taskbridge.TaskError as exc:
+      return f"snapshot save failed: {exc}"
+
+  async def finalize_deliverables(self) -> str:
+    """Deterministic Finalizer (`FIN`): checks manifest deliverables and restores snapshots if broken."""
+    await self._sync_manifest()
+    check_py = (
+        "import json, os, shutil, zipfile\n"
+        "manifest = '.ple_state/manifest.json'\n"
+        "items = []\n"
+        "if os.path.isfile(manifest):\n"
+        "  try: items = json.load(open(manifest)).get('deliverables', [])\n"
+        "  except Exception: items = []\n"
+        f"items = list(dict.fromkeys([d for d in items if isinstance(d, str)] + {json.dumps(self.written_paths)}))\n"
+        "def ok(p):\n"
+        "  if not os.path.isfile(p) or os.path.islink(p) or os.path.getsize(p) <= 0: return False\n"
+        "  ext = os.path.splitext(p)[1].lower()\n"
+        "  try:\n"
+        "    if ext == '.json': json.load(open(p, encoding='utf-8'))\n"
+        "    elif ext in ('.xlsx','.xlsm','.docx','.zip'):\n"
+        "      with zipfile.ZipFile(p) as zf:\n"
+        "        ns = set(zf.namelist())\n"
+        "        if ext == '.docx' and 'word/document.xml' not in ns: return False\n"
+        "        if ext in ('.xlsx','.xlsm') and not any(n.startswith('xl/worksheets/sheet') for n in ns): return False\n"
+        "    elif ext == '.pdf':\n"
+        "      if not open(p,'rb').read(16).startswith(b'%PDF-'): return False\n"
+        "    return True\n"
+        "  except Exception: return False\n"
+        "restored, missing = [], []\n"
+        "for rel in items:\n"
+        "  c = rel.lstrip('/')\n"
+        "  if c.startswith('app/'): c = c[4:]\n"
+        "  if c.startswith('.ple_'): continue\n"
+        "  if ok(c): continue\n"
+        "  hit = False\n"
+        "  for lbl in ('best_feasible', 'best_valid'):\n"
+        "    s = os.path.join('.ple_snapshots', lbl, c)\n"
+        "    if ok(s):\n"
+        "      os.makedirs(os.path.dirname(c) or '.', exist_ok=True)\n"
+        "      if os.path.islink(c): os.unlink(c)\n"
+        "      shutil.copyfile(s, c)\n"
+        "      restored.append(f'{c}<-{lbl}')\n"
+        "      hit = True; break\n"
+        "  if not hit: missing.append(c)\n"
+        "print(json.dumps({'restored': restored, 'missing': missing}))\n"
+    )
+    try:
+      res = await self.session.exec(f"python3 -c {shlex.quote(check_py)}", 10)
+      raw = (res.get("output") or "").strip().splitlines()
+      info = json.loads(raw[-1]) if raw else {}
+      parts = []
+      if info.get("restored"):
+        parts.append("restored from snapshot: " + ", ".join(info["restored"]))
+      if info.get("missing"):
+        parts.append("missing/invalid: " + ", ".join(info["missing"]))
+      return "; ".join(parts)
+    except (taskbridge.TaskError, ValueError, IndexError):
+      return ""
+
+  async def _verify_deliverables_gate(self) -> str:
+    """Runs deterministic regular-file, open/formula, and verify.py checks in workdir."""
+    tracked_list = list(dict.fromkeys(self.written_paths + self.manifest_deliverables))
+    paths_json = json.dumps(tracked_list)
+    py_check = (
+        "import json, os, subprocess, sys, zipfile, xml.etree.ElementTree as ET\n"
+        f"tracked = {paths_json}\n"
+        "rows, symlinks, format_errors = [], [], []\n"
+        "max_deliv_mtime = 0.0\n"
+        "ERR_TOKENS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!')\n"
+        "def check_format(p):\n"
+        "  ext = os.path.splitext(p)[1].lower()\n"
+        "  try:\n"
+        "    if ext == '.json': json.load(open(p, encoding='utf-8'))\n"
+        "    elif ext in ('.xlsx', '.xlsm'):\n"
+        "      with zipfile.ZipFile(p) as zf:\n"
+        "        names = [n for n in zf.namelist() if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]\n"
+        "        if not names: return f'{p}: xlsx missing worksheets'\n"
+        "        for n in names:\n"
+        "          root = ET.fromstring(zf.read(n))\n"
+        "          for c in root.iter():\n"
+        "            if c.tag.endswith('}v') and c.text and c.text.strip() in ERR_TOKENS:\n"
+        "              return f'{p}: spreadsheet formula error {c.text.strip()} in {n}'\n"
+        "    elif ext == '.docx':\n"
+        "      with zipfile.ZipFile(p) as zf:\n"
+        "        if 'word/document.xml' not in zf.namelist(): return f'{p}: docx missing word/document.xml'\n"
+        "        ET.fromstring(zf.read('word/document.xml'))\n"
+        "    elif ext == '.zip':\n"
+        "      with zipfile.ZipFile(p) as zf:\n"
+        "        if zf.testzip() is not None: return f'{p}: corrupt zip entry'\n"
+        "    elif ext == '.pdf':\n"
+        "      if not open(p, 'rb').read(16).startswith(b'%PDF-'): return f'{p}: missing %PDF- header'\n"
+        "    elif ext == '.ifc':\n"
+        "      if 'ISO-10303-21' not in open(p, encoding='utf-8', errors='replace').read(4096): return f'{p}: invalid IFC header'\n"
+        "    elif ext == '.dxf':\n"
+        "      txt = open(p, encoding='utf-8', errors='replace').read(200000)\n"
+        "      if 'SECTION' not in txt and 'EOF' not in txt: return f'{p}: invalid DXF markers'\n"
+        "  except Exception as e:\n"
+        "    return f'{p}: open check failed ({e})'\n"
+        "  return None\n"
+        "for root, dirs, files in os.walk('.'):\n"
+        "  dirs[:] = [d for d in sorted(dirs) if not d.startswith('.') and d != 'ple_tool_outputs']\n"
+        "  for fn in sorted(files):\n"
+        "    if fn.startswith('.'): continue\n"
+        "    p = os.path.relpath(os.path.join(root, fn), '.')\n"
+        "    is_link = os.path.islink(p)\n"
+        "    sz = os.path.getsize(p) if os.path.exists(p) else -1\n"
+        "    rows.append(f'{p}: {sz}B' + (' [SYMLINK]' if is_link else ' [regular]'))\n"
+        "    if is_link:\n"
+        "      symlinks.append(p)\n"
+        "    elif sz > 0:\n"
+        "      max_deliv_mtime = max(max_deliv_mtime, os.path.getmtime(p))\n"
+        "      fe = check_format(p)\n"
+        "      if fe: format_errors.append(fe)\n"
+        "missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]\n"
+        "verify_status = 'not_present'\n"
+        "verify_out = ''\n"
+        "if os.path.isfile('.ple_state/verify.py'):\n"
+        "  vm = os.path.getmtime('.ple_state/verify.py')\n"
+        "  r = subprocess.run([sys.executable, '.ple_state/verify.py'], capture_output=True, text=True, timeout=30)\n"
+        "  verify_out = (r.stdout + r.stderr).strip()[:1500]\n"
+        "  verify_status = 'pass' if r.returncode == 0 else f'fail({r.returncode})'\n"
+        "  if vm < max_deliv_mtime and r.returncode != 0: verify_status += ':stale'\n"
+        "hard_pass = not missing and not symlinks and not format_errors and (verify_status in ('not_present', 'pass'))\n"
+        "print('FILES:\\n' + ('\\n'.join(rows[:60]) or '(none)'))\n"
+        "print('TRACKED_ISSUES:', json.dumps(missing))\n"
+        "print('SYMLINKS:', json.dumps(symlinks))\n"
+        "print('FORMAT_ERRORS:', json.dumps(format_errors))\n"
+        "print('VERIFY_PY:', verify_status)\n"
+        "if verify_out: print('VERIFY_OUT:', verify_out)\n"
+        "print('GATE_PASS:', json.dumps(hard_pass))\n"
+    )
+    try:
+      res = await self.session.exec(f"python3 -c {shlex.quote(py_check)}", 45)
+      out = res.get("output") or ""
+      passed = False
+      for line in out.splitlines():
+        if line.startswith("GATE_PASS:"):
+          passed = line.split(":", 1)[1].strip() == "true"
+      self._last_gate_passed = passed
+      if passed:
+        verify_ran = "VERIFY_PY: pass" in out
+        await self.save_snapshot("best_feasible" if verify_ran else "best_valid")
+      return clip(f"exit code {res['exit_code']}\n{out}", 6000)
+    except taskbridge.TaskError as exc:
+      self._last_gate_passed = False
       return f"file-system verification probe failed: {exc}"
+
+  async def _attach_image_if_valid(self, label: str, image_path: str) -> str | None:
+    try:
+      data = await self.session.read_file(self.path(image_path))
+      if not data or len(data) > MAX_IMAGE_BYTES:
+        return None
+      b64 = base64.b64encode(data).decode("ascii")
+      self.pending_images.append((label, f"data:image/png;base64,{b64}"))
+      return f"visual image rendered ({len(data)} bytes) and attached as user observation"
+    except taskbridge.TaskError:
+      return None
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -944,6 +1487,7 @@ class Agent:
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
     self.instruction_base = self.session.instruction
+    self.manifest_deliverables = []
     self.messages = [
         {
             "role": "system",
@@ -955,6 +1499,7 @@ class Agent:
         },
         {"role": "user", "content": self.instruction_base},
     ]
+    await self._init_ple_state()
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
@@ -994,32 +1539,45 @@ class Agent:
           })
           continue
         if visible(reply.text):
+          must_check = self.verify_round < VERIFY_PASSES or not self._last_gate_passed
           can_verify = (
-              self.verify_round < VERIFY_PASSES
-              and (left is None or left > self.finish_margin + 90)
+              must_check
+              and self.gate_retries < MAX_GATE_RETRIES
+              and (left is None or left > self.finish_margin + 30)
           )
           if can_verify:
             self.verify_round += 1
             self.effort_tier = "solve"
             fs_report = await self._verify_deliverables_gate()
-            self.messages.append({
-                "role": "user",
-                "content": (
-                    "Independent Verification Gate (pass"
-                    f" {self.verify_round}/{VERIFY_PASSES}):\n"
-                    f"{fs_report}\n\n"
-                    "Before finalizing, check: (1) every required deliverable"
-                    " exists as a non-empty regular file (never a symlink) at"
-                    " its exact path and format; (2) all calculations, unit"
-                    " conversions, dimensional tolerances, and governing code"
-                    " clauses are verified in Python; (3) any binary artifact"
-                    " (.xlsx, .pdf, .docx, .zip) is reopened and readable."
-                    " Fix any gap now with tools, or if everything passes,"
-                    " reply with your verified final deliverable summary."
-                ),
-            })
-            nudges, head = 0, ""
-            continue
+            if not self._last_gate_passed or self.verify_round <= VERIFY_PASSES:
+              if not self._last_gate_passed:
+                self.gate_retries += 1
+                gate_header = (
+                    f"Pre-Exit Verification Gate FAILED (attempt {self.gate_retries}/{MAX_GATE_RETRIES}):"
+                )
+              else:
+                gate_header = (
+                    f"Independent Verification Gate (pass {self.verify_round}/{VERIFY_PASSES}):"
+                )
+              self.messages.append({
+                  "role": "user",
+                  "content": (
+                      f"{gate_header}\n"
+                      f"{fs_report}\n\n"
+                      "Before finalizing, check: (1) every required deliverable"
+                      " exists as a non-empty regular file (never a symlink) at"
+                      " its exact path and format with zero spreadsheet formula"
+                      " errors (#REF!/#DIV/0!/#VALUE!/#NAME?); (2) all"
+                      " calculations, unit conversions, tolerances, and"
+                      " .ple_state/verify.py checks pass; (3) if edits broke a"
+                      " valid deliverable, restore with `python3"
+                      " .ple_state/ple_snap.py restore best_feasible` (or"
+                      " `best_valid`). Fix any gap now with tools, or if"
+                      " GATE_PASS is true, reply with your verified summary."
+                  ),
+              })
+              nudges, head = 0, ""
+              continue
           return text or self.session.final_message
         if nudges >= 2:
           return text or self.session.final_message
@@ -1034,29 +1592,73 @@ class Agent:
         continue
       nudges, head = 0, ""
       executed: list[tuple[str, dict[str, Any]]] = []
+      stagnation_hints: list[str] = []
+      mutated_this_turn = False
+      truncated_call_hit = False
       for call, args in zip(reply.calls.values(), arguments):
         if isinstance(args, dict):
           executed.append((call["name"], args))
           result = await self.run_tool(call["name"], args)
+          if call["name"] in ("write_file", "edit_file") and not result.startswith("error:"):
+            mutated_this_turn = True
+          elif call["name"] == "bash" and not self._is_readonly_bash(str(args.get("command", ""))) and result.startswith("exit code 0"):
+            mutated_this_turn = True
+          err_sig = normalize_error_signature(call["name"], args, result)
+          if err_sig:
+            self.error_counts[err_sig] = self.error_counts.get(err_sig, 0) + 1
+            if self.error_counts[err_sig] >= MAX_REPEAT_FAILURES:
+              stagnation_hints.append(
+                  f"Repeat-failure guard triggered for `{call['name']}` ({self.error_counts[err_sig]} identical errors). "
+                  "Switch strategy: inspect `.ple_state/precedence.md`, use a different library/decomposition, or test a smaller isolated script."
+              )
         else:
           result = args
+          if reply.finish == "length":
+            truncated_call_hit = True
         if reply.finish == "length" and isinstance(args, str):
           result += (
-              f" Your reply hit the {self.max_output}-token output limit; write"
-              " large files in parts."
+              f" Truncated Tool-Call Guard: your reply hit the {self.max_output}-token"
+              " output limit while emitting JSON tool arguments. Write large files in"
+              " smaller parts or generate them via a Python script in `bash`."
           )
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
-      self._update_effort_tier(executed)
       left = self.session.time_left()
-      if left is not None:
+      if left is not None and self.messages[-1]["role"] == "tool":
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if mutated_this_turn:
+        self.turns_since_mutation = 0
+        self._last_gate_passed = False
+      else:
+        self.turns_since_mutation += 1
+      if self.turns_since_mutation >= MAX_STAGNATION_TURNS:
+        self.turns_since_mutation = 0
+        stagnation_hints.append(
+            f"Stagnation guard: {MAX_STAGNATION_TURNS} turns elapsed without creating or updating a deliverable file. "
+            "Materialize a baseline deliverable at its exact path and checkpoint it with `.ple_state/ple_snap.py save best_valid`."
+        )
+      if self.pending_images:
+        img_parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": "Visual inspection render(s): " + ", ".join(lbl for lbl, _ in self.pending_images),
+            }
+        ]
+        for _, data_url in self.pending_images:
+          img_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+        self.messages.append({"role": "user", "content": img_parts})
+        self.pending_images.clear()
+      if stagnation_hints or truncated_call_hit:
+        notes_msg = "\n".join(stagnation_hints) if stagnation_hints else ""
+        if notes_msg:
+          self.messages.append({"role": "user", "content": notes_msg})
+      self._update_effort_tier(executed)
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
   async def finish(self, why: str) -> str:
-    """Prompts the model for a final summary without tools when time is up.
+    """Reserves finalization budget, flushes missing deliverables once, and summarizes without tools.
 
     Args:
       why: Reason string prepended to the wrap-up prompt.
@@ -1064,6 +1666,34 @@ class Agent:
     Returns:
       The final summary text, falling back to `self.session.final_message`.
     """
+    left = self.session.time_left()
+    if self.manifest_deliverables or self.written_paths:
+      gate_report = await self._verify_deliverables_gate()
+      if not self._last_gate_passed and (left is None or left > 25):
+        self.messages.append({
+            "role": "user",
+            "content": (
+                f"{why} Deliverable flush required before final wrap-up:\n"
+                f"{gate_report}\n"
+                "You have one final tool turn to write/fix or restore missing"
+                " deliverables (`python3 .ple_state/ple_snap.py restore best_valid`)."
+            ),
+        })
+        try:
+          flush_reply = await self.complete(
+              tool_choice="auto",
+              reserve=0 if left is None else left - max(10, taskbridge.time_share(left, 35)),
+              head="",
+          )
+          if flush_reply.calls:
+            self.messages.append(flush_reply.message())
+            for call in flush_reply.calls.values():
+              args = parse_arguments(call)
+              out = await self.run_tool(call["name"], args) if isinstance(args, dict) else args
+              self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": out})
+            await self.finalize_deliverables()
+        except (CutOff, openai.OpenAIError, OutOfTime):
+          pass
     self.messages.append({
         "role": "user",
         "content": (
@@ -1072,10 +1702,9 @@ class Agent:
         ),
     })
     left = self.session.time_left()
-    # the summary call gets taskbridge.time_share(left, 30) seconds, and at
-    # least 5
+    # Reserve up to FINISH_RESERVE_SEC (60s) for clean wrap-up
     reserve = (
-        0 if left is None else left - max(5, taskbridge.time_share(left, 30))
+        0 if left is None else left - max(5, taskbridge.time_share(left, FINISH_RESERVE_SEC))
     )
     try:
       text = visible(
@@ -1642,16 +2271,7 @@ class Agent:
     )
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
-    """Dispatches a tool call by `name` and returns its clipped text output.
-
-    Args:
-      name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
-        `mcp_find`, `mcp_call`, or a direct MCP tool name).
-      args: Parsed tool arguments dictionary.
-
-    Returns:
-      The tool output or error string.
-    """
+    """Dispatches a tool call by `name` and returns zero-loss spilled/clipped text output."""
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
       if name == "mcp_call":
@@ -1661,7 +2281,7 @@ class Agent:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        return await self.spill_output(await server.call(t["name"], args), f"mcp_{name}")
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       handler = {
@@ -1672,11 +2292,13 @@ class Agent:
           "inspect_artifact": self.inspect_artifact,
           "pin_state": self.pin_state,
       }.get(name)
-      return (
-          clip(await handler(**args))
-          if handler
-          else f"error: there is no tool named {name}"
-      )
+      if not handler:
+        return f"error: there is no tool named {name}"
+      raw_out = await handler(**args)
+      for img_match in re.finditer(r"\[IMAGE_ARTIFACT:([^\]]+)\]", raw_out or ""):
+        img_path = img_match.group(1).strip()
+        await self._attach_image_if_valid(img_path, img_path)
+      return await self.spill_output(raw_out, name)
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -1760,8 +2382,8 @@ class Agent:
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
-    if path not in self.written_paths:
-      self.written_paths.append(path)
+    self._track_deliverable_path(path)
+    await self._sync_manifest()
     return f"{path} now holds {size} bytes"
 
   async def edit_file(
@@ -1792,39 +2414,53 @@ class Agent:
         self.path(path),
         text.replace(old_text, new_text, -1 if replace_all else 1),
     )
-    if path not in self.written_paths:
-      self.written_paths.append(path)
+    self._track_deliverable_path(path)
+    await self._sync_manifest()
     return f"replaced {count if replace_all else 1} occurrence(s) in {path}"
 
   async def pin_state(
       self,
       objective: str = "",
+      task_type: str = "",
       units_and_codes: str = "",
       parameters: str = "",
       deliverables: str = "",
       decisions: str = "",
+      precedence: str = "",
+      facts_register: str = "",
+      checklist: str = "",
   ) -> str:
-    """Pins engineering state inside `self.messages[1]` outside compaction."""
+    """Pins engineering state into `self.messages[1]` and `.ple_state/` outside compaction."""
     updates = {
         "objective": objective,
+        "task_type": task_type,
         "units_and_codes": units_and_codes,
         "parameters": parameters,
         "deliverables": deliverables,
         "decisions": decisions,
+        "precedence": precedence,
+        "facts_register": facts_register,
+        "checklist": checklist,
     }
     for key, val in updates.items():
       if isinstance(val, str) and val.strip():
         self.pinned_state[key] = val.strip()
-    lines = [
-        f"- **{k}**: {v}" for k, v in self.pinned_state.items() if v
-    ]
-    if len(self.messages) >= 2 and lines:
-      base = self.instruction_base or self.session.instruction
-      self.messages[1]["content"] = (
-          f"{base}\n\n---\n## Pinned Engineering State (Preserved Across"
-          " Compaction)\n"
-          + "\n".join(lines)
-      )
+    if deliverables.strip():
+      for item in re.split(r"[\n,;]+", deliverables):
+        c = self._normalize_rel_path(item)
+        if c and c not in self.manifest_deliverables:
+          self.manifest_deliverables.append(c)
+    try:
+      if precedence.strip():
+        await self.session.write_file(self.path(".ple_state/precedence.md"), precedence.strip() + "\n")
+      if facts_register.strip():
+        await self.session.write_file(self.path(".ple_state/facts_register.json"), facts_register.strip() + "\n")
+      if checklist.strip():
+        await self.session.write_file(self.path(".ple_state/checklist.json"), checklist.strip() + "\n")
+      await self._sync_manifest()
+    except taskbridge.TaskError:
+      pass
+    self._refresh_pinned_message()
     return (
         "pinned engineering state updated ("
         + ", ".join(self.pinned_state.keys())
@@ -1832,13 +2468,21 @@ class Agent:
     )
 
   async def inspect_artifact(
-      self, path: str, max_pages: int = 10, max_rows: int = 25
+      self, path: str, max_pages: int = 10, max_rows: int = 25, render_visual: bool = False
   ) -> str:
     """Inspects spreadsheets, CAD/BIM, PDFs, documents, and images cleanly."""
     ext = posixpath.splitext(path.lower())[1]
     max_pages = max(1, min(int(max_pages or 10), 40))
     max_rows = max(1, min(int(max_rows or 25), 100))
     resolved = self.path(path)
+    if render_visual:
+      try:
+        r = await self.session.exec(f"python3 .ple_state/render_view.py {shlex.quote(resolved)} 1", 30)
+        m = re.search(r"\[IMAGE_ARTIFACT:([^\]]+)\]", r.get("output") or "")
+        if m:
+          await self._attach_image_if_valid(path, m.group(1).strip())
+      except taskbridge.TaskError:
+        pass
     if ext == ".pdf" or ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}:
       qpath = shlex.quote(resolved)
       if ext == ".pdf":
@@ -1867,7 +2511,7 @@ class Agent:
                 "    sys.exit(0)\n"
                 "  except Exception:\n"
                 "    pass\n"
-                "print('PDF text tools unavailable; inspect raw bytes or render with container utilities.')"
+                "print('PDF text tools unavailable; inspect raw bytes or render with render_visual=true.')"
             )
             + "; fi"
         )
@@ -2123,6 +2767,24 @@ class Agent:
     Returns:
       `True` if any tool results were truncated or turns were summarized.
     """
+    # Prune multimodal image_url blocks older than IMAGE_PRUNE_TURNS assistant turns
+    assistant_idxs = [n for n, m in enumerate(self.messages) if m["role"] == "assistant"]
+    cutoff_idx = assistant_idxs[-IMAGE_PRUNE_TURNS] if len(assistant_idxs) > IMAGE_PRUNE_TURNS else 2
+    pruned_imgs = 0
+    for idx in range(2, min(cutoff_idx, len(self.messages))):
+      m = self.messages[idx]
+      if m["role"] == "user" and isinstance(m.get("content"), list):
+        new_parts = []
+        changed = False
+        for part in m["content"]:
+          if isinstance(part, dict) and part.get("type") == "image_url":
+            new_parts.append({"type": "text", "text": "[prior rendered image pruned to save context]"})
+            changed = True
+            pruned_imgs += 1
+          else:
+            new_parts.append(part)
+        if changed:
+          m["content"] = new_parts
     unread = {id(m) for m in self.unread()}
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
@@ -2135,7 +2797,7 @@ class Agent:
     for n, m in results if force else results[:-KEEP_RECENT_RESULTS]:
       if force and self.context_window and size <= self.compact_at():
         break
-      if len(m["content"]) > 600 and id(m) not in unread:
+      if isinstance(m["content"], str) and len(m["content"]) > 600 and id(m) not in unread:
         size -= (len(m["content"]) - 400) // 4
         m["content"] = (
             m["content"][:400]
@@ -2143,8 +2805,8 @@ class Agent:
             " ...]"
         )
         cuts.append(n)
-    if cuts:
-      await self.session.log(f"context: cut {len(cuts)} old tool results")
+    if cuts or pruned_imgs:
+      await self.session.log(f"context: cut {len(cuts)} old tool results, pruned {pruned_imgs} old images")
       self.prompt_tokens = self.estimate_prompt_tokens()
       if (
           not force
@@ -2158,7 +2820,7 @@ class Agent:
     while cut > 3 and self.messages[cut]["role"] == "tool":
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
-      return bool(cuts)
+      return bool(cuts or pruned_imgs)
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
@@ -2169,19 +2831,19 @@ class Agent:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
-      return bool(cuts)
+      return bool(cuts or pruned_imgs)
     await self.report(notes)
     if notes.finish is None:
       await self.session.log(
           "context: the notes were cut short, so the turns are kept"
       )
-      return bool(cuts)
+      return bool(cuts or pruned_imgs)
     text = visible(notes.text)
     if not text:
       await self.session.log(
           "context: the notes came back empty, so the turns are kept"
       )
-      return bool(cuts)
+      return bool(cuts or pruned_imgs)
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
     self.messages = (
@@ -2196,6 +2858,7 @@ class Agent:
         }]
         + self.messages[cut:]
     )
+    self._refresh_pinned_message()
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
@@ -2210,7 +2873,10 @@ class Agent:
     Returns:
       `True` if at least one unread tool result was shortened, else `False`.
     """
-    unread = [m for m in self.unread() if len(m["content"]) > 2 * UNREAD_KEEP]
+    unread = [
+        m for m in self.unread()
+        if isinstance(m["content"], str) and len(m["content"]) > 2 * UNREAD_KEEP
+    ]
     if not unread:
       return False
     share = None

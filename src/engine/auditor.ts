@@ -351,7 +351,7 @@ const OFFICIAL_GOOGLE_CLOUD_MODELS = new Set([
       ruleSource: 'kit check',
       title: 'PLE-hardened custom-openai harness layout ready',
       detail:
-        'Ships serve.py (bash, read_file, write_file, edit_file, inspect_artifact, pin_state, verification gate, dynamic reasoning_effort, adaptive MCP, remedy, compaction) over taskbridge.py with Apache-2.0 LICENSE.',
+        'Ships serve.py (bash, read_file, write_file, edit_file, inspect_artifact + render_visual vision pass-through, pin_state + .ple_state/, spill-to-disk, Pre-Exit Verification Gate with Excel formula & verify.py checks, snapshot promotion, stagnation guard, dynamic reasoning_effort) over taskbridge.py with deterministic Finalizer & Apache-2.0 LICENSE.',
       remediation: 'No action needed.',
       focusSection: 'identity',
     });
