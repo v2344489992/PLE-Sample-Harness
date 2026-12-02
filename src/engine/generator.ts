@@ -74,10 +74,20 @@ function buildSubmissionYaml(c: SubmissionConfig): string {
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt`;
 
+  const effortOverride =
+    c.architecture === 'custom-openai' && c.thinkingLevel && c.thinkingLevel !== 'high'
+      ? `\n  REASONING_EFFORT: "${c.thinkingLevel}"`
+      : '';
+
+  const customOpenAiFlags =
+    c.architecture === 'custom-openai'
+      ? `\n  DYNAMIC_EFFORT: "1"\n  VERIFY_PASSES: "1"`
+      : '';
+
   const envBlock =
-    c.architecture === 'modular-python'
+    c.architecture === 'modular-python' || c.architecture === 'custom-openai'
       ? `env:
-  MAX_OUTPUT_TOKENS: "${c.maxTokens}"${compactAt ? `\n  COMPACT_AT_TOKENS: "${compactAt}"` : ''}
+  MAX_OUTPUT_TOKENS: "${c.maxTokens}"${compactAt ? `\n  COMPACT_AT_TOKENS: "${compactAt}"` : ''}${effortOverride}${customOpenAiFlags}
 `
       : '';
 
@@ -1450,6 +1460,11 @@ async def call_mcp_tool(
 }
 
 function buildRequirementsTxt(c: SubmissionConfig): string {
+  if (c.architecture === 'custom-openai') {
+    return `openai==3.26.1
+websockets==15.0.1
+`;
+  }
   if (c.architecture === 'pi-template') {
     return `websockets==14.1
 httpx==0.28.1
@@ -1458,6 +1473,802 @@ httpx==0.28.1
   return `websockets==14.1
 httpx==0.28.1
 pydantic==2.10.6
+`;
+}
+
+function escapePyTripleQuote(text: string): string {
+  return text.replace(/\\/g, '\\\\').replace(/"""/g, '\\"""');
+}
+
+function buildCustomOpenAiReadmeMd(c: SubmissionConfig): string {
+  return `# ${c.name} (Custom OpenAI PLE Harness)
+
+Submission built from the official \`ple/sample_submissions/custom-openai\` architecture.
+
+## Files
+
+- \`submission.yaml\`: Manifest configured for \`${c.modelId}\` with \`COMPACT_AT_TOKENS\` and \`MAX_OUTPUT_TOKENS\`.
+- \`serve.py\`: OpenAI Chat Completions + Responses API (\`gpt-6\` / \`/v1/responses\`) streaming agent loop with \`bash\`, \`read_file\`, \`write_file\` (\`append\`), \`edit_file\` (\`replace_all\`), adaptive MCP discovery (\`<server>__<tool>\` or \`mcp_find\`/\`mcp_call\`), auto-remediation (\`remedy\`), and compaction (\`compact\`/\`cut_unread\`).
+- \`taskbridge.py\`: Official Serve Protocol v1 WebSocket bridge (\`0.0.0.0:$PORT\`, \`MAX_FRAME = 16 MiB\`) with \`Session\`, chunked \`write_file\`, Streamable HTTP MCP client, and cancel propagation.
+- \`requirements.txt\`: Pinned \`openai==3.26.1\` and \`websockets==15.0.1\`.
+
+## Verification
+
+\`\`\`bash
+uv run python -m kit check .
+uv run python eval/run.py --submission . --set dev --env-file ../local_orch/local.env
+\`\`\`
+`;
+}
+
+function buildCustomOpenAiTaskBridgePy(): string {
+  return `"""Serve Protocol v1 bridge adapted from ple/sample_submissions/custom-openai/taskbridge.py."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from collections.abc import Awaitable, Callable
+import inspect
+import json
+import os
+import sys
+from typing import Any
+import uuid
+import websockets
+
+MAX_FRAME = 16 << 20
+WRITE_CHUNK = (MAX_FRAME - 4096) * 3 // 4
+MCP_PROTOCOL_VERSION = "2025-03-26"
+TEXT_HEADERS = {
+    "content-type": "application/json",
+    "accept": "application/json, text/event-stream",
+}
+
+
+class Cancelled(Exception):
+    """Raised when the host sends cancel or closes the socket."""
+
+
+class Session:
+    """Coroutine interface to the task container over Serve Protocol v1."""
+
+    def __init__(self, ws: Any, task: dict[str, Any]) -> None:
+        self._ws = ws
+        self.task = task
+        self.session: str = task.get("session", "")
+        self.instruction: str = task.get("instruction", "")
+        self.workdir: str = task.get("workdir", "/app")
+        self.timeout_sec: int | None = task.get("timeout_sec")
+        self.mcp_servers: list[dict[str, Any]] = task.get("mcp_servers") or []
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._cancelled = False
+        self._mcp_headers: dict[str, dict[str, str]] = {}
+        self._mcp_id = 0
+        self._send_lock = asyncio.Lock()
+
+    def close_pending(self, reason: str = "connection lost") -> None:
+        self._cancelled = True
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.set_exception(Cancelled(reason))
+
+    async def _send(self, frame: dict[str, Any]) -> None:
+        raw = json.dumps(frame)
+        if len(raw.encode("utf-8")) > MAX_FRAME:
+            raise ValueError(f"{frame.get('type')} frame exceeds {MAX_FRAME} bytes")
+        async with self._send_lock:
+            await self._ws.send(raw)
+
+    async def _call(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self._cancelled:
+            raise Cancelled("cancelled")
+        req_id = uuid.uuid4().hex
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        try:
+            await self._send({**payload, "id": req_id})
+            return await fut
+        finally:
+            self._pending.pop(req_id, None)
+
+    async def exec(self, command: str, timeout_sec: int = 120) -> tuple[int, str, bool]:
+        res = await self._call({"type": "exec", "command": command, "timeout_sec": max(1, min(int(timeout_sec), 600))})
+        return int(res.get("exit_code", -1)), str(res.get("output", "")), bool(res.get("timed_out", False))
+
+    async def read_file(self, path: str) -> bytes:
+        res = await self._call({"type": "read_file", "path": path})
+        if not res.get("ok"):
+            raise OSError(str(res.get("error", f"read_file failed: {path}")))
+        return base64.b64decode(res.get("content_b64", ""))
+
+    async def write_file(self, path: str, content: str | bytes, append: bool = False) -> int:
+        raw = content.encode("utf-8") if isinstance(content, str) else content
+        if not raw:
+            res = await self._call({"type": "write_file", "path": path, "content_b64": "", "append": bool(append)})
+            if not res.get("ok"):
+                raise OSError(str(res.get("error", f"write_file failed: {path}")))
+            return int(res.get("size", 0))
+        size = 0
+        for idx, offset in enumerate(range(0, len(raw), WRITE_CHUNK)):
+            chunk = raw[offset : offset + WRITE_CHUNK]
+            res = await self._call({
+                "type": "write_file",
+                "path": path,
+                "content_b64": base64.b64encode(chunk).decode("ascii"),
+                "append": bool(append or idx > 0),
+            })
+            if not res.get("ok"):
+                raise OSError(str(res.get("error", f"write_file failed: {path}")))
+            size = int(res.get("size", size + len(chunk)))
+        return size
+
+    async def http(self, url: str, method: str = "GET", headers: dict[str, str] | None = None, body: str | bytes = b"") -> tuple[int, dict[str, str], bytes]:
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        res = await self._call({
+            "type": "http",
+            "url": url,
+            "method": method,
+            "headers": headers or {},
+            "body_b64": base64.b64encode(raw).decode("ascii"),
+        })
+        if not res.get("ok"):
+            raise OSError(str(res.get("error", f"http failed: {url}")))
+        return (
+            int(res.get("status", 0)),
+            {str(k).lower(): str(v) for k, v in (res.get("headers") or {}).items()},
+            base64.b64decode(res.get("body_b64", "")),
+        )
+
+    def _mcp_server(self, name: str) -> str:
+        for s in self.mcp_servers:
+            if s.get("name") == name or s.get("id") == name:
+                return str(s["url"])
+        raise KeyError(f"unknown MCP server: {name}")
+
+    async def _mcp_post(self, url: str, headers: dict[str, str], body: dict[str, Any]) -> tuple[dict[str, str], dict[str, Any]]:
+        status, resp_headers, raw = await self.http(url, method="POST", headers=headers, body=json.dumps(body))
+        if status >= 400:
+            raise OSError(f"MCP HTTP {status}: {raw.decode('utf-8', 'replace')[:300]}")
+        text = raw.decode("utf-8", "replace").strip()
+        if not text:
+            return resp_headers, {}
+        if "text/event-stream" in resp_headers.get("content-type", "") or text.startswith("data:") or text.startswith("event:"):
+            last: dict[str, Any] = {}
+            buf: list[str] = []
+            for line in text.splitlines():
+                if line.startswith("data:"):
+                    buf.append(line[5:].strip())
+                elif not line and buf:
+                    try:
+                        last = json.loads("\\n".join(buf))
+                    except json.JSONDecodeError:
+                        pass
+                    buf.clear()
+            if buf:
+                try:
+                    last = json.loads("\\n".join(buf))
+                except json.JSONDecodeError:
+                    pass
+            return resp_headers, last
+        return resp_headers, json.loads(text)
+
+    async def mcp_init(self, name: str) -> dict[str, str]:
+        if name in self._mcp_headers:
+            return self._mcp_headers[name]
+        url = self._mcp_server(name)
+        self._mcp_id += 1
+        resp_headers, msg = await self._mcp_post(url, dict(TEXT_HEADERS), {
+            "jsonrpc": "2.0",
+            "id": self._mcp_id,
+            "method": "initialize",
+            "params": {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "custom-openai", "version": "1.0"}},
+        })
+        hdrs = dict(TEXT_HEADERS)
+        if "mcp-session-id" in resp_headers:
+            hdrs["mcp-session-id"] = resp_headers["mcp-session-id"]
+        proto = (msg.get("result") or {}).get("protocolVersion") or resp_headers.get("mcp-protocol-version") or MCP_PROTOCOL_VERSION
+        hdrs["mcp-protocol-version"] = str(proto)
+        await self._mcp_post(url, hdrs, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self._mcp_headers[name] = hdrs
+        return hdrs
+
+    async def mcp_tools(self, name: str) -> list[dict[str, Any]]:
+        hdrs = await self.mcp_init(name)
+        url = self._mcp_server(name)
+        tools: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            self._mcp_id += 1
+            params = {"cursor": cursor} if cursor else {}
+            _, msg = await self._mcp_post(url, hdrs, {"jsonrpc": "2.0", "id": self._mcp_id, "method": "tools/list", "params": params})
+            res = msg.get("result") or {}
+            tools.extend(res.get("tools") or [])
+            cursor = res.get("nextCursor")
+            if not cursor:
+                return tools
+
+    async def mcp_call(self, name: str, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+        hdrs = await self.mcp_init(name)
+        url = self._mcp_server(name)
+        self._mcp_id += 1
+        _, msg = await self._mcp_post(url, hdrs, {
+            "jsonrpc": "2.0",
+            "id": self._mcp_id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments or {}},
+        })
+        if "error" in msg:
+            raise RuntimeError(f"MCP error from {name}.{tool}: {msg['error']}")
+        return msg.get("result") or {}
+
+    async def log(self, text: str) -> None:
+        await self._send({"type": "log", "text": text})
+
+    async def usage(self, model: str, input_tokens: int, output_tokens: int, **extra: int) -> None:
+        frame: dict[str, Any] = {"type": "usage", "model": model, "input_tokens": input_tokens, "output_tokens": output_tokens}
+        frame.update(extra)
+        await self._send(frame)
+
+
+async def _serve(solve: Callable[[Session], Awaitable[str]], ws: Any) -> None:
+    task = json.loads(await ws.recv())
+    if task.get("type") != "task":
+        raise ValueError(f"expected task frame, got {task.get('type')!r}")
+    session = Session(ws, task)
+
+    async def reader() -> None:
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                mtype = msg.get("type")
+                if mtype == "cancel":
+                    session.close_pending("cancelled")
+                    return
+                if mtype == "result":
+                    fut = session._pending.get(msg.get("id"))
+                    if fut and not fut.done():
+                        fut.set_result(msg)
+        except Exception as exc:
+            session.close_pending(str(exc))
+
+    read_task = asyncio.create_task(reader())
+    solve_task = asyncio.create_task(solve(session))
+    done, _ = await asyncio.wait({read_task, solve_task}, return_when=asyncio.FIRST_COMPLETED)
+    try:
+        if solve_task in done:
+            final_msg = await solve_task
+            await session._send({"type": "done", "final_message": final_msg or ""})
+        else:
+            solve_task.cancel()
+            try:
+                await solve_task
+            except BaseException:
+                pass
+            await session._send({"type": "done", "final_message": "Stopped early: task cancelled."})
+    except Exception as exc:
+        print(f"taskbridge error: {exc}", file=sys.stderr)
+        try:
+            await session._send({"type": "error", "message": str(exc)})
+        except Exception:
+            pass
+    finally:
+        read_task.cancel()
+
+
+def run(solve: Callable[[Session], Awaitable[str]]) -> None:
+    if not callable(solve) or not inspect.iscoroutinefunction(solve):
+        raise TypeError("solve(session) must be an async coroutine")
+    port = int(os.environ.get("PORT", "8080"))
+
+    async def main() -> None:
+        async with websockets.serve(lambda ws: _serve(solve, ws), "0.0.0.0", port, max_size=MAX_FRAME, ping_interval=None):
+            await asyncio.Future()
+
+    asyncio.run(main())
+`;
+}
+
+function buildCustomOpenAiServePy(c: SubmissionConfig): string {
+  const customGuidance = escapePyTripleQuote(
+    [c.systemPrompt.trim(), c.harnessNote.trim()].filter(Boolean).join('\n\n')
+  );
+  return `"""OpenAI tool-calling harness adapted from ple/sample_submissions/custom-openai/serve.py with PLE upgrades."""
+
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import os
+import posixpath
+import re
+import shlex
+import sys
+from typing import Any
+import xml.etree.ElementTree as ET
+import zipfile
+
+import openai
+import taskbridge
+
+MODEL = os.environ.get("MODEL_NAME", "${yamlEscape(c.modelId.replace(/^(openai-compatible|google-cloud)\//, ''))}")
+MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
+EFFORT = os.environ.get("REASONING_EFFORT") or (
+    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+)
+DYNAMIC_EFFORT = os.environ.get("DYNAMIC_EFFORT", "1") != "0"
+EXPLORE_EFFORT = os.environ.get("EXPLORE_EFFORT", "medium")
+VERIFY_PASSES = int(os.environ.get("VERIFY_PASSES", "1"))
+RESPONSES_MODELS = ("gpt-6",)
+RESPONSES_ONLY = re.compile(r"/v1/responses|not supported.{0,80} in /v1/chat/completions")
+CACHE_MARK = "claude" in MODEL.lower()
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "${resolveCompactAtTokens(c) ?? 150000}"))
+TOOL_RESULT_CHARS = 30_000
+DIRECT_MCP_CHARS = 40_000
+MAX_TOOLS = 128
+KEEP_RECENT_RESULTS = 12
+FINISH_MARGIN_SEC = 180
+RETRY_WAITS = (5, 15, 30, 60, 120)
+CONTEXT_FULL = re.compile(
+    r"context.?(length|window|size|limit)|maximum context|too many tokens|prompt is too long|maximum prompt length"
+    r"|(input|prompt|request|messages?)\\b[^.]{0,40}(too long|exceed)|exceed[^.]{0,40}(token|context)",
+    re.I,
+)
+UNSUPPORTED = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support|not (allowed|permitted)|extra (inputs|fields)|unexpected",
+    re.I,
+)
+CALL_FIELDS = {"index", "id", "type", "function"}
+FUNCTION_FIELDS = {"name", "arguments"}
+DELTA_FIELDS = {"role", "content", "tool_calls", "function_call", "refusal", "audio", "annotations", "reasoning_content", "reasoning"}
+
+client = openai.AsyncOpenAI(
+    base_url=os.environ.get("MODEL_BASE_URL"),
+    api_key=os.environ.get("MODEL_API_KEY") or "none",
+    max_retries=0,
+    timeout=900,
+)
+
+USER_GUIDANCE = """${customGuidance}"""
+
+SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it starts in {workdir}), read_file, write_file, edit_file, inspect_artifact, and pin_state. The container has no internet access.{mcp}
+
+""" + USER_GUIDANCE + """
+
+- Use inspect_artifact for spreadsheets (.xlsx), CAD/BIM (.dxf, .ifc), PDFs, and raster drawings before guessing callouts.
+- Call pin_state right after inspecting inputs to lock units, design codes, boundary conditions, and deliverable paths across compaction.
+- Write every deliverable as a regular file (never a symlink) at its exact path and verify numbers/units in Python.
+You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) and the key results."""
+
+MCP_DIRECT = "\\n\\nThe task also offers its own tools (the functions named <server>__<tool>)."
+MCP_CATALOG = "\\n\\nThe task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call to run it.\\n{catalog}"
+
+
+def tool(name: str, description: str, required: list[str], **properties: Any) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
+    }
+
+
+TOOLS = [
+    tool(
+        "bash",
+        "Run a bash command in the task container and return its exit code and output. Each call starts a new shell in the working directory: only files persist between calls.",
+        ["command"],
+        command={"type": "string"},
+        timeout_sec={"type": "integer", "description": "Stop the command after this many seconds (default 120)."},
+    ),
+    tool("read_file", "Read a text file from the task container.", ["path"], path={"type": "string"}),
+    tool(
+        "write_file",
+        "Create or overwrite a file in the task container; parent directories are created.",
+        ["path", "content"],
+        path={"type": "string"},
+        content={"type": "string"},
+        append={"type": "boolean", "description": "Add to the end of the file instead (write a large file in parts)."},
+    ),
+    tool(
+        "edit_file",
+        "Replace exact text in a file. old_text must occur exactly once unless replace_all is true.",
+        ["path", "old_text", "new_text"],
+        path={"type": "string"},
+        old_text={"type": "string"},
+        new_text={"type": "string"},
+        replace_all={"type": "boolean"},
+    ),
+    tool(
+        "inspect_artifact",
+        "Summarize structured engineering artifacts (.xlsx, .xlsm, .docx, .dxf, .ifc, .pdf, .csv, .json, .zip, or images).",
+        ["path"],
+        path={"type": "string"},
+        max_pages={"type": "integer"},
+        max_rows={"type": "integer"},
+    ),
+    tool(
+        "pin_state",
+        "Pin governing engineering requirements, units, code clauses, parameters, and deliverable paths across compaction.",
+        [],
+        objective={"type": "string"},
+        units_and_codes={"type": "string"},
+        parameters={"type": "string"},
+        deliverables={"type": "string"},
+        decisions={"type": "string"},
+    ),
+]
+MCP_TOOLS = [
+    tool("mcp_find", "Show the description and parameters of the task's own tools that match a query.", ["query"], query={"type": "string"}),
+    tool("mcp_call", "Run one of the task's own tools.", ["server", "name", "arguments"], server={"type": "string"}, name={"type": "string"}, arguments={"type": "object"}),
+]
+
+
+def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    marker = f"\\n...[{len(text) - limit} chars omitted]...\\n"
+    head = (limit - len(marker)) * 2 // 3
+    tail = limit - len(marker) - head
+    return text[:head] + marker + (text[-tail:] if tail else "")
+
+
+def visible(text: str) -> str:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    text = re.sub(r"<think>.*", "", text, flags=re.S)
+    return text.strip()
+
+
+class Agent:
+    def __init__(self, session: taskbridge.Session) -> None:
+        self.session = session
+        self.messages: list[dict[str, Any]] = []
+        self.tools = list(TOOLS)
+        self.mcp: dict[str, tuple[str, str]] = {}
+        self.catalog: list[tuple[str, dict[str, Any]]] = []
+        self.max_output = int(os.environ.get("MAX_OUTPUT_TOKENS", "${c.maxTokens}"))
+        self.output_param = "max_completion_tokens"
+        self.use_effort = bool(EFFORT)
+        self.dynamic_effort = DYNAMIC_EFFORT
+        self.effort_tier = "explore" if DYNAMIC_EFFORT else "solve"
+        self.use_responses = any(m in MODEL.lower() for m in RESPONSES_MODELS)
+        self.prompt_tokens = 0
+        self.context_window: int | None = None
+        self.instruction_base = ""
+        self.pinned_state: dict[str, str] = {}
+        self.written_paths: list[str] = []
+        self.verify_round = 0
+        loop = asyncio.get_running_loop()
+        self.deadline = loop.time() + (session.timeout_sec or ${c.agentTimeoutSec})
+        self.finish_margin = min(FINISH_MARGIN_SEC, (session.timeout_sec or ${c.agentTimeoutSec}) / 4)
+
+    def path(self, p: str) -> str:
+        return posixpath.join(self.session.workdir, p) if not posixpath.isabs(p) else p
+
+    def estimate_prompt_tokens(self) -> int:
+        return sum(len(json.dumps(m)) for m in self.messages) // 4
+
+    def _active_effort(self, tool_choice: str) -> str | None:
+        if not self.use_effort:
+            return None
+        if tool_choice == "none" or not self.dynamic_effort:
+            return EFFORT
+        return EXPLORE_EFFORT if self.effort_tier == "explore" else EFFORT
+
+    @staticmethod
+    def _is_readonly_bash(command: str) -> bool:
+        cmd = command.strip()
+        if not cmd or any(tok in cmd for tok in (">", ">>", "| tee", "python", "rm ", "mv ", "cp ", "mkdir ")):
+            return False
+        return cmd.split()[0].rsplit("/", 1)[-1] in {"ls", "find", "pwd", "head", "tail", "wc", "file", "stat", "cat", "which", "pdfinfo"}
+
+    def _update_effort_tier(self, executed: list[tuple[str, dict[str, Any]]]) -> None:
+        if not self.dynamic_effort:
+            self.effort_tier = "solve"
+            return
+        for name, args in executed:
+            if name in {"read_file", "inspect_artifact", "mcp_find", "pin_state"}:
+                continue
+            if name == "bash" and self._is_readonly_bash(str(args.get("command", ""))):
+                continue
+            self.effort_tier = "solve"
+            return
+        self.effort_tier = "explore"
+
+    async def discover_mcp(self) -> str:
+        if not self.session.mcp_servers:
+            return ""
+        discovered: list[tuple[str, dict[str, Any]]] = []
+        for s in self.session.mcp_servers:
+            sname = str(s.get("name") or s.get("id") or "mcp")
+            try:
+                for t in await self.session.mcp_tools(sname):
+                    discovered.append((sname, t))
+            except Exception as exc:
+                await self.session.log(f"mcp discovery failed for {sname}: {exc}")
+        self.catalog = discovered
+        direct = [
+            tool(f"{sn}__{t['name']}", t.get("description") or t["name"], list((t.get("inputSchema") or {}).get("required") or []), **((t.get("inputSchema") or {}).get("properties") or {}))
+            for sn, t in discovered
+        ]
+        if len(TOOLS) + len(direct) <= MAX_TOOLS and len(json.dumps(direct)) <= DIRECT_MCP_CHARS:
+            self.tools = list(TOOLS) + direct
+            for (sn, t), fn in zip(discovered, direct):
+                self.mcp[fn["function"]["name"]] = (sn, t["name"])
+            return MCP_DIRECT
+        self.tools = list(TOOLS) + list(MCP_TOOLS)
+        summary = "\\n".join(f"- {sn}.{t.get('name')}: {(t.get('description') or '')[:100]}" for sn, t in discovered)
+        return MCP_CATALOG.format(catalog=summary or "(none)")
+
+    def _request_kwargs(self, messages: list[dict[str, Any]], tool_choice: str) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": MODEL,
+            "messages": messages,
+            "tools": self.tools,
+            "tool_choice": tool_choice,
+            self.output_param: self.max_output,
+        }
+        effort = self._active_effort(tool_choice)
+        if effort:
+            kwargs["reasoning_effort"] = effort
+        return kwargs
+
+    async def _create(self, messages: list[dict[str, Any]], tool_choice: str = "auto") -> Any:
+        waits = iter(RETRY_WAITS)
+        while True:
+            try:
+                kwargs = self._request_kwargs(messages, tool_choice)
+                return await client.chat.completions.create(**kwargs)
+            except openai.APIStatusError as exc:
+                body = str(exc)
+                if exc.status_code == 400:
+                    if self.output_param == "max_completion_tokens" and "max_completion_tokens" in body:
+                        self.output_param = "max_tokens"
+                        continue
+                    if self.use_effort and UNSUPPORTED.search(body):
+                        if self.dynamic_effort and self.effort_tier == "explore":
+                            self.dynamic_effort = False
+                            self.effort_tier = "solve"
+                        else:
+                            self.use_effort = False
+                        continue
+                    if CONTEXT_FULL.search(body) and await self.compact(force=True):
+                        messages = self.messages
+                        continue
+                if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
+                    raise
+                failure: Exception = exc
+            except openai.APIError as exc:
+                failure = exc
+            wait = next(waits, None)
+            if wait is None:
+                raise failure
+            left = self.deadline - asyncio.get_running_loop().time()
+            if left - wait < self.finish_margin:
+                raise failure
+            await self.session.log(f"model call failed ({str(failure)[:200]}); retrying in {wait}s")
+            await asyncio.sleep(wait)
+
+    async def compact(self, force: bool = False) -> bool:
+        results = [(i, m) for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        target = results if force else results[:-KEEP_RECENT_RESULTS]
+        cuts = 0
+        for _, m in target:
+            c = str(m.get("content", ""))
+            if len(c) > 600:
+                m["content"] = c[:400] + "\\n[... removed to save context; run the tool again if needed ...]"
+                cuts += 1
+        if cuts:
+            await self.session.log(f"context: cut {cuts} old tool results")
+            return True
+        return False
+
+    async def _pin_state(self, args: dict[str, Any]) -> str:
+        for key in ("objective", "units_and_codes", "parameters", "deliverables", "decisions"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                self.pinned_state[key] = val.strip()
+        lines = [f"- **{k}**: {v}" for k, v in self.pinned_state.items() if v]
+        if len(self.messages) >= 2 and lines:
+            self.messages[1]["content"] = (
+                f"{self.instruction_base}\\n\\n---\\n## Pinned Engineering State (Preserved Across Compaction)\\n"
+                + "\\n".join(lines)
+            )
+        return "pinned engineering state updated (" + ", ".join(self.pinned_state.keys()) + ")"
+
+    async def _inspect_artifact(self, args: dict[str, Any]) -> str:
+        path = str(args["path"])
+        ext = posixpath.splitext(path.lower())[1]
+        max_rows = max(1, min(int(args.get("max_rows", 25) or 25), 100))
+        max_pages = max(1, min(int(args.get("max_pages", 10) or 10), 40))
+        resolved = self.path(path)
+        if ext == ".pdf" or ext in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}:
+            qpath = shlex.quote(resolved)
+            cmd = (
+                f"pdftotext -layout -f 1 -l {max_pages} {qpath} - 2>/dev/null || pdfinfo {qpath} 2>/dev/null || file {qpath}"
+                if ext == ".pdf"
+                else f"tesseract {qpath} stdout 2>/dev/null || identify {qpath} 2>/dev/null || file {qpath}"
+            )
+            _, out, _ = await self.session.exec(cmd, 60)
+            return clip(out or "(no output)")
+        data = await self.session.read_file(resolved)
+        if ext in {".xlsx", ".xlsm"}:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                shared = []
+                if "xl/sharedStrings.xml" in zf.namelist():
+                    root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    shared = ["".join(t.text or "" for t in si.iter() if t.tag.endswith("}t")) for si in root if si.tag.endswith("}si")]
+                sheets = [n for n in sorted(zf.namelist()) if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")]
+                out = [f"XLSX {path} ({len(sheets)} sheets):"]
+                for spath in sheets[:10]:
+                    out.append(f"=== {spath} ===")
+                    sroot = ET.fromstring(zf.read(spath))
+                    rc = 0
+                    for row in sroot.iter():
+                        if not row.tag.endswith("}row"):
+                            continue
+                        rc += 1
+                        if rc > max_rows:
+                            continue
+                        cells = []
+                        for c in row:
+                            if not c.tag.endswith("}c"):
+                                continue
+                            val = "".join(ch.text or "" for ch in c if ch.tag.endswith("}v"))
+                            if c.attrib.get("t") == "s" and val.isdigit() and int(val) < len(shared):
+                                val = shared[int(val)]
+                            if val:
+                                cells.append(f"{c.attrib.get('r', '')}:{val}")
+                        if cells:
+                            out.append(" | ".join(cells))
+                return clip("\\n".join(out))
+        if ext == ".zip":
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                return "\\n".join(f"- {i.filename} ({i.file_size}B)" for i in zf.infolist()[:120])
+        if ext in {".csv", ".tsv"}:
+            rows = list(csv.reader(io.StringIO(data.decode("utf-8", "replace")), delimiter="\\t" if ext == ".tsv" else ","))
+            return "\\n".join(" | ".join(r[:20]) for r in rows[: max_rows + 1])
+        return clip(data.decode("utf-8", "replace"))
+
+    async def _verify_deliverables_gate(self) -> str:
+        paths_json = json.dumps(self.written_paths)
+        py_check = (
+            f"import json, os; tracked = {paths_json}; "
+            "rows, symlinks = [], []; "
+            "for r, ds, fs in os.walk('.'): "
+            "  ds[:] = [d for d in sorted(ds) if not d.startswith('.')]; "
+            "  for fn in sorted(fs): "
+            "    if fn.startswith('.'): continue; "
+            "    p = os.path.relpath(os.path.join(r, fn), '.'); "
+            "    rows.append(f'{p}: {os.path.getsize(p) if os.path.exists(p) else -1}B' + (' [SYMLINK]' if os.path.islink(p) else ' [regular]')); "
+            "    if os.path.islink(p): symlinks.append(p); "
+            "missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]; "
+            "print('FILES:\\n' + ('\\n'.join(rows[:60]) or '(none)')); print('TRACKED_ISSUES:', json.dumps(missing)); print('SYMLINKS:', json.dumps(symlinks))"
+        )
+        code, out, _ = await self.session.exec(f"python3 -c {shlex.quote(py_check)}", 30)
+        return clip(f"exit {code}\\n{out}", 6000)
+
+    async def run_tool(self, name: str, args: dict[str, Any]) -> str:
+        try:
+            if name == "bash":
+                code, out, timed_out = await self.session.exec(str(args["command"]), int(args.get("timeout_sec", ${c.execTimeoutSec})))
+                return clip(f"exit {code}{' (timed out)' if timed_out else ''}\\n{out}")
+            if name == "read_file":
+                data = await self.session.read_file(self.path(str(args["path"])))
+                if b"\\0" in data[:8192]:
+                    return f"{args['path']} is binary ({len(data)} bytes); call inspect_artifact(path=...) or bash."
+                return clip(data.decode("utf-8", "replace"))
+            if name == "write_file":
+                p = str(args["path"])
+                size = await self.session.write_file(self.path(p), str(args["content"]), append=bool(args.get("append", False)))
+                if p not in self.written_paths:
+                    self.written_paths.append(p)
+                return f"{p} now holds {size} bytes"
+            if name == "edit_file":
+                p = str(args["path"])
+                target = self.path(p)
+                text = (await self.session.read_file(target)).decode("utf-8", "replace")
+                old, new = str(args["old_text"]), str(args["new_text"])
+                replace_all = bool(args.get("replace_all", False))
+                cnt = text.count(old) if old else 0
+                if cnt == 0:
+                    return f"error: old_text was not found in {p}"
+                if cnt > 1 and not replace_all:
+                    return f"error: old_text occurs {cnt} times in {p}; set replace_all or add context"
+                await self.session.write_file(target, text.replace(old, new, -1 if replace_all else 1))
+                if p not in self.written_paths:
+                    self.written_paths.append(p)
+                return f"replaced {cnt if replace_all else 1} occurrence(s) in {p}"
+            if name == "inspect_artifact":
+                return await self._inspect_artifact(args)
+            if name == "pin_state":
+                return await self._pin_state(args)
+            if name in self.mcp:
+                sn, tn = self.mcp[name]
+                res = await self.session.mcp_call(sn, tn, args)
+                return clip(json.dumps(res, indent=2))
+            if name == "mcp_find":
+                q = str(args.get("query", "")).lower()
+                matches = [{"server": sn, "name": t.get("name"), "schema": t.get("inputSchema")} for sn, t in self.catalog if q in json.dumps(t).lower()]
+                return clip(json.dumps(matches[:15], indent=2))
+            if name == "mcp_call":
+                res = await self.session.mcp_call(str(args["server"]), str(args["name"]), dict(args.get("arguments") or {}))
+                return clip(json.dumps(res, indent=2))
+            return f"unknown tool: {name}"
+        except Exception as exc:
+            return clip(f"tool error ({type(exc).__name__}): {exc}")
+
+    async def run(self) -> str:
+        mcp_note = await self.discover_mcp()
+        minutes = max(1, round((self.session.timeout_sec or ${c.agentTimeoutSec}) / 60))
+        self.instruction_base = self.session.instruction
+        self.messages = [
+            {"role": "system", "content": SYSTEM.format(workdir=self.session.workdir, mcp=mcp_note, minutes=minutes)},
+            {"role": "user", "content": self.instruction_base},
+        ]
+        while True:
+            left = self.deadline - asyncio.get_running_loop().time()
+            if left <= self.finish_margin:
+                break
+            if self.estimate_prompt_tokens() >= COMPACT_AT_TOKENS:
+                await self.compact(force=False)
+            resp = await self._create(self.messages, "auto")
+            usage = getattr(resp, "usage", None)
+            if usage:
+                in_t = int(getattr(usage, "prompt_tokens", 0) or 0)
+                out_t = int(getattr(usage, "completion_tokens", 0) or 0)
+                self.prompt_tokens = in_t
+                await self.session.usage(MODEL, in_t, out_t)
+            msg = resp.choices[0].message
+            tool_calls = list(getattr(msg, "tool_calls", None) or [])
+            assistant_entry: dict[str, Any] = {"role": "assistant", "content": getattr(msg, "content", "") or ""}
+            if tool_calls:
+                assistant_entry["tool_calls"] = [
+                    {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                    for tc in tool_calls
+                ]
+            self.messages.append(assistant_entry)
+            if not tool_calls:
+                if self.verify_round < VERIFY_PASSES and left > self.finish_margin + 90:
+                    self.verify_round += 1
+                    self.effort_tier = "solve"
+                    fs_report = await self._verify_deliverables_gate()
+                    self.messages.append({
+                        "role": "user",
+                        "content": f"Independent Verification Gate ({self.verify_round}/{VERIFY_PASSES}):\\n{fs_report}\\n\\nVerify regular files (no symlinks), Python unit/code-clause checks, and readable binary deliverables before replying.",
+                    })
+                    continue
+                return visible(assistant_entry["content"])
+            executed: list[tuple[str, dict[str, Any]]] = []
+            for tc in tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError as exc:
+                    out = f"error: invalid JSON arguments ({exc})"
+                else:
+                    executed.append((tc.function.name, args))
+                    out = await self.run_tool(tc.function.name, args)
+                left_min = max(0, int((self.deadline - asyncio.get_running_loop().time()) // 60))
+                self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": f"{out}\\n[{left_min}m left]"})
+            self._update_effort_tier(executed)
+
+        self.messages.append({"role": "user", "content": "Time limit nearly reached. Provide a concise final summary of the deliverables written so far without calling any tool."})
+        resp = await self._create(self.messages, "none")
+        return visible((resp.choices[0].message.content or "") if resp.choices else "")
+
+
+async def solve(session: taskbridge.Session) -> str:
+    print(f"task: workdir {session.workdir}, model {MODEL}, {len(session.mcp_servers)} MCP server(s)", file=sys.stderr)
+    return await Agent(session).run()
+
+
+if __name__ == "__main__":
+    taskbridge.run(solve)
 `;
 }
 
@@ -1908,125 +2719,165 @@ export function generateRepositoryFiles(config: SubmissionConfig): GeneratedFile
       purpose: 'Root submission manifest defining name slug, model_api, install steps, and serve command.',
       content: buildSubmissionYaml(config),
     },
-    {
-      id: 'serve.py',
-      zone: 'submission',
-      path: 'serve.py',
-      language: 'python',
-      purpose: 'WebSocket server binding 0.0.0.0:$PORT within 120s and delegating one task session to harness.solve.',
-      content: buildServePy(config),
-    },
-    {
-      id: 'harness.py',
-      zone: 'submission',
-      path: 'harness.py',
-      language: 'python',
-      purpose:
-        config.architecture === 'pi-template'
-          ? 'Pi template wrapper configuring THINKING level and NOTE strategy.'
-          : 'Core agent loop managing wall-clock budget, MCP discovery, tool calls, usage emission, and cancellation.',
-      content: config.architecture === 'pi-template' ? buildPiHarnessPy(config) : buildModularHarnessPy(config),
-      editableField: 'harnessNote',
-    },
-    {
-      id: 'taskbridge.py',
-      zone: 'submission',
-      path: 'taskbridge.py',
-      language: 'python',
-      purpose: 'PLE Protocol v1 WebSocket helper with request/result ID correlation and instant cancel propagation.',
-      content: buildTaskBridgePy(config),
-    },
   ];
 
-  if (config.architecture === 'modular-python') {
+  if (config.architecture === 'custom-openai') {
     files.push(
       {
-        id: 'llm/client.py',
+        id: 'serve.py',
         zone: 'submission',
-        path: 'llm/client.py',
+        path: 'serve.py',
         language: 'python',
-        purpose: 'Unified LLM adapter supporting Anthropic/Claude prompt caching and OpenAI-compatible endpoints.',
-        content: buildLlmClientPy(config),
+        purpose: 'OpenAI Chat Completions + Responses API harness with inspect_artifact, pin_state, verification gate, and dynamic reasoning_effort.',
+        content: buildCustomOpenAiServePy(config),
       },
       {
-        id: 'llm/retry.py',
+        id: 'taskbridge.py',
         zone: 'submission',
-        path: 'llm/retry.py',
+        path: 'taskbridge.py',
         language: 'python',
-        purpose: 'Exponential backoff for 429/5xx transient errors while failing fast on 400s.',
-        content: buildLlmRetryPy(config),
+        purpose: 'Official custom-openai Serve Protocol v1 WebSocket server and Streamable HTTP MCP bridge.',
+        content: buildCustomOpenAiTaskBridgePy(),
       },
       {
-        id: 'tools/registry.py',
+        id: 'LICENSE',
         zone: 'submission',
-        path: 'tools/registry.py',
-        language: 'python',
-        purpose: 'Function schemas exposed to the model and router onto TaskBridge protocol calls.',
-        content: buildToolsRegistryPy(config),
-      },
-      {
-        id: 'tools/shell.py',
-        zone: 'submission',
-        path: 'tools/shell.py',
-        language: 'python',
-        purpose: 'Stateless bash -c exec wrapper.',
-        content: buildToolsShellPy(config),
-      },
-      {
-        id: 'tools/files.py',
-        zone: 'submission',
-        path: 'tools/files.py',
-        language: 'python',
-        purpose: 'Base64 file reader and >10 MB chunked writer using append: true.',
-        content: buildToolsFilesPy(config),
-      },
-      {
-        id: 'tools/mcp.py',
-        zone: 'submission',
-        path: 'tools/mcp.py',
-        language: 'python',
-        purpose: 'MCP http client that summarizes >500 KB tools/list payloads before inserting into context.',
-        content: buildToolsMcpPy(config),
-      },
-      {
-        id: 'prompts/system.md',
-        zone: 'submission',
-        path: 'prompts/system.md',
+        path: 'LICENSE',
         language: 'markdown',
-        purpose: 'Primary system prompt loaded at task start.',
-        content: config.systemPrompt,
-        editableField: 'systemPrompt',
+        purpose: 'Apache-2.0 open-source license required at submission repo root for Stage 1/2 eligibility.',
+        content: 'Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/\n\nLicensed under the Apache License, Version 2.0 (the "License").\n',
+      },
+      {
+        id: 'README.md',
+        zone: 'submission',
+        path: 'README.md',
+        language: 'markdown',
+        purpose: 'Quickstart documentation matching ple/sample_submissions/custom-openai.',
+        content: buildCustomOpenAiReadmeMd(config),
       }
     );
   } else {
     files.push(
       {
-        id: 'task-tools.ts',
+        id: 'serve.py',
         zone: 'submission',
-        path: 'task-tools.ts',
-        language: 'typescript',
-        purpose: 'Pi adapter mapping read/write/edit/bash tool calls onto TaskBridge WebSocket frames.',
-        content: `// Official submission-template bridge adapter for Pi 1.1.0\n// Maps Pi read, write, edit, and bash tools onto PLE TaskBridge protocol requests.\nexport const TOOL_BRIDGE_MODE = "ple-websocket-v1";\n`,
+        path: 'serve.py',
+        language: 'python',
+        purpose: 'WebSocket server binding 0.0.0.0:$PORT within 120s and delegating one task session to harness.solve.',
+        content: buildServePy(config),
       },
       {
-        id: 'package.json',
+        id: 'harness.py',
         zone: 'submission',
-        path: 'package.json',
-        language: 'json',
-        purpose: 'Pinned Pi 1.1.0 agent runtime dependency.',
-        content: JSON.stringify(
-          {
-            name: config.name || 'ple-pi-entry',
-            private: true,
-            dependencies: {
-              '@mariozechner/pi-coding-agent': '1.1.0',
-            },
-          },
-          null,
-          2
-        ),
+        path: 'harness.py',
+        language: 'python',
+        purpose:
+          config.architecture === 'pi-template'
+            ? 'Pi template wrapper configuring THINKING level and NOTE strategy.'
+            : 'Core agent loop managing wall-clock budget, MCP discovery, tool calls, usage emission, and cancellation.',
+        content: config.architecture === 'pi-template' ? buildPiHarnessPy(config) : buildModularHarnessPy(config),
+        editableField: 'harnessNote',
+      },
+      {
+        id: 'taskbridge.py',
+        zone: 'submission',
+        path: 'taskbridge.py',
+        language: 'python',
+        purpose: 'PLE Protocol v1 WebSocket helper with request/result ID correlation and instant cancel propagation.',
+        content: buildTaskBridgePy(config),
       }
     );
+
+    if (config.architecture === 'modular-python') {
+      files.push(
+        {
+          id: 'llm/client.py',
+          zone: 'submission',
+          path: 'llm/client.py',
+          language: 'python',
+          purpose: 'Unified LLM adapter supporting Anthropic/Claude prompt caching and OpenAI-compatible endpoints.',
+          content: buildLlmClientPy(config),
+        },
+        {
+          id: 'llm/retry.py',
+          zone: 'submission',
+          path: 'llm/retry.py',
+          language: 'python',
+          purpose: 'Exponential backoff for 429/5xx transient errors while failing fast on 400s.',
+          content: buildLlmRetryPy(config),
+        },
+        {
+          id: 'tools/registry.py',
+          zone: 'submission',
+          path: 'tools/registry.py',
+          language: 'python',
+          purpose: 'Function schemas exposed to the model and router onto TaskBridge protocol calls.',
+          content: buildToolsRegistryPy(config),
+        },
+        {
+          id: 'tools/shell.py',
+          zone: 'submission',
+          path: 'tools/shell.py',
+          language: 'python',
+          purpose: 'Stateless bash -c exec wrapper.',
+          content: buildToolsShellPy(config),
+        },
+        {
+          id: 'tools/files.py',
+          zone: 'submission',
+          path: 'tools/files.py',
+          language: 'python',
+          purpose: 'Base64 file reader and >10 MB chunked writer using append: true.',
+          content: buildToolsFilesPy(config),
+        },
+        {
+          id: 'tools/mcp.py',
+          zone: 'submission',
+          path: 'tools/mcp.py',
+          language: 'python',
+          purpose: 'MCP http client that summarizes >500 KB tools/list payloads before inserting into context.',
+          content: buildToolsMcpPy(config),
+        },
+        {
+          id: 'prompts/system.md',
+          zone: 'submission',
+          path: 'prompts/system.md',
+          language: 'markdown',
+          purpose: 'Primary system prompt loaded at task start.',
+          content: config.systemPrompt,
+          editableField: 'systemPrompt',
+        }
+      );
+    } else {
+      files.push(
+        {
+          id: 'task-tools.ts',
+          zone: 'submission',
+          path: 'task-tools.ts',
+          language: 'typescript',
+          purpose: 'Pi adapter mapping read/write/edit/bash tool calls onto TaskBridge WebSocket frames.',
+          content: `// Official submission-template bridge adapter for Pi 1.1.0\n// Maps Pi read, write, edit, and bash tools onto PLE TaskBridge protocol requests.\nexport const TOOL_BRIDGE_MODE = "ple-websocket-v1";\n`,
+        },
+        {
+          id: 'package.json',
+          zone: 'submission',
+          path: 'package.json',
+          language: 'json',
+          purpose: 'Pinned Pi 1.1.0 agent runtime dependency.',
+          content: JSON.stringify(
+            {
+              name: config.name || 'ple-pi-entry',
+              private: true,
+              dependencies: {
+                '@mariozechner/pi-coding-agent': '1.1.0',
+              },
+            },
+            null,
+            2
+          ),
+        }
+      );
+    }
   }
 
   files.push(

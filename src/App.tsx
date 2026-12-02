@@ -55,7 +55,10 @@ function loadSavedTasks(): DevTaskRecord[] {
     return (parsed as DevTaskRecord[])
       .filter((t) => !REMOVED_PRECODED_IDS.has(t.id))
       .map((t) =>
-        t.source === 'nim-live' && t.status === 'usable' && t.score === 1
+        t.source === 'nim-live' &&
+        t.status === 'usable' &&
+        t.score === 1 &&
+        !t.gradingStatus
           ? { ...t, score: null }
           : t
       );

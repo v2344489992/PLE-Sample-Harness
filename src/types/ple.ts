@@ -4,7 +4,7 @@ export type DevLabSubTab = 'tasks' | 'nim-test' | 'protocol';
 
 export type WriteupSubTab = 'rubric' | 'figures' | 'draft';
 
-export type HarnessArchitecture = 'modular-python' | 'pi-template';
+export type HarnessArchitecture = 'custom-openai' | 'modular-python' | 'pi-template';
 
 export type ProviderRoute = 'google-cloud' | 'nvidia-nim' | 'local-llamacpp';
 

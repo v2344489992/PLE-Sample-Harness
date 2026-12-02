@@ -185,9 +185,10 @@ export function ConfiguratorView({
                 <span className="block text-xs font-medium text-slate-300 mb-1.5">
                   Harness Architecture
                 </span>
-                <div className="grid grid-cols-2 gap-2 p-1 bg-[#0B111E] border border-slate-800 rounded-md">
+                <div className="grid grid-cols-3 gap-1.5 p-1 bg-[#0B111E] border border-slate-800 rounded-md">
                   {(
                     [
+                      ['custom-openai', 'Custom OpenAI'],
                       ['modular-python', 'Modular Python'],
                       ['pi-template', 'Pi Template'],
                     ] as Array<[HarnessArchitecture, string]>
@@ -196,7 +197,7 @@ export function ConfiguratorView({
                       key={arch}
                       type="button"
                       onClick={() => onChange({ architecture: arch })}
-                      className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                      className={`px-2 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
                         config.architecture === arch
                           ? 'bg-amber-500 text-slate-950 font-semibold'
                           : 'text-slate-400 hover:text-slate-100'
@@ -207,7 +208,9 @@ export function ConfiguratorView({
                   ))}
                 </div>
                 <p className="text-[11px] text-slate-400 mt-1.5">
-                  {config.architecture === 'modular-python'
+                  {config.architecture === 'custom-openai'
+                    ? 'Derived from ple/sample_submissions/custom-openai (serve.py + taskbridge.py, openai SDK).'
+                    : config.architecture === 'modular-python'
                     ? 'Provider-agnostic llm/ & tools/ modules over taskbridge.py.'
                     : 'Mirrors official submission-template (Pi 1.1.0 + task-tools.ts).'}
                 </p>
@@ -903,10 +906,12 @@ export function ConfiguratorView({
                 />
               </div>
 
-              {config.architecture === 'modular-python' && (
+              {(config.architecture === 'modular-python' || config.architecture === 'custom-openai') && (
                 <div>
                   <label htmlFor="sys-prompt" className="block text-xs font-medium text-slate-300 mb-1.5">
-                    <span className="font-mono">prompts/system.md</span>
+                    <span className="font-mono">
+                      {config.architecture === 'custom-openai' ? 'serve.py SYSTEM' : 'prompts/system.md'}
+                    </span>
                   </label>
                   <textarea
                     id="sys-prompt"

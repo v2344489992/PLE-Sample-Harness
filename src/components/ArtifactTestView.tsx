@@ -102,7 +102,7 @@ interface NimTestResult {
   }>;
 }
 
-type TestBackendMode = 'nim' | 'llamacpp';
+type TestBackendMode = 'nim' | 'llamacpp' | 'self-test';
 
 const NIM_MODELS = PROVIDER_PRESETS['nvidia-nim'].suggestedModels.map((m) =>
   m.replace(/^openai-compatible\//, '')
@@ -118,6 +118,13 @@ function isDeliverableFilePath(p: string): boolean {
   return p.startsWith('deliverables/') || p.startsWith('output/') || p.includes('/output/');
 }
 
+function stripThinkText(text: string): string {
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/g, '')
+    .replace(/<think>[\s\S]*/g, '')
+    .trim();
+}
+
 export function ArtifactTestView({
   config,
   focusedTaskId,
@@ -128,7 +135,11 @@ export function ArtifactTestView({
   const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
 
   const [testBackend, setTestBackend] = useState<TestBackendMode>(() =>
-    config.providerRoute === 'local-llamacpp' ? 'llamacpp' : 'nim'
+    config.architecture === 'custom-openai' && config.providerRoute !== 'local-llamacpp'
+      ? 'self-test'
+      : config.providerRoute === 'local-llamacpp'
+      ? 'llamacpp'
+      : 'nim'
   );
   const [selectedTaskId, setSelectedTaskId] = useState<string>(
     focusedTaskId || OFFLINE_29_DEV_TASKS[0]?.id || 'backfeed-energization-reply'
@@ -164,6 +175,7 @@ export function ArtifactTestView({
   const [selectedFailureCategory, setSelectedFailureCategory] = useState<FailureCategory>('None');
   const [copiedFile, setCopiedFile] = useState<boolean>(false);
   const [savedToTracker, setSavedToTracker] = useState<boolean>(false);
+  const [fallbackOnOverload, setFallbackOnOverload] = useState<boolean>(true);
 
   const previewSeqRef = useRef<number>(0);
 
@@ -264,7 +276,11 @@ export function ArtifactTestView({
     }
   };
 
-  const handleRunNimTest = async () => {
+  const handleRunNimTest = async (modelOverride?: string) => {
+    const modelToRun = modelOverride || selectedModel;
+    if (modelOverride) {
+      setSelectedModel(modelOverride);
+    }
     setRunning(true);
     setNimProgress('Starting background NIM job...');
     setRunError(null);
@@ -276,12 +292,13 @@ export function ArtifactTestView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           taskId: selectedTaskId,
-          modelId: selectedModel,
+          modelId: modelToRun,
           customInstruction,
           starterSpec,
           systemPrompt: config.systemPrompt,
           harnessNote: config.harnessNote,
           maxTokens: Math.min(Math.max(config.maxTokens, 8192), 16384),
+          fallbackOnOverload,
         }),
       });
       const startData = await safeReadJson<{ ok?: boolean; jobId?: string; maxTurns?: number; error?: string }>(
@@ -447,7 +464,7 @@ export function ArtifactTestView({
 
       const sysPrompt =
         config.systemPrompt.trim() ||
-        'You are a physical engineering agent. Inspect workdir, run Python calculations, write exact deliverable files, and summarize deliverables concisely.';
+        'You are an expert engineering agent working inside a Linux workdir with custom-openai tools (bash, read_file, write_file, edit_file). Write exact deliverable files and finish cleanly.';
 
       const seededList = Array.isArray(sessionData.seedFiles)
         ? (sessionData.seedFiles as string[]).slice(0, 40).join(', ')
@@ -457,7 +474,7 @@ export function ArtifactTestView({
         { role: 'system', content: sysPrompt },
         {
           role: 'user',
-          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files: ${seededList || 'none'}\nSandbox Environment: Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools to verify calculations in Python, write EVERY requested deliverable file to disk (write_file for text/JSON/CSV/Markdown or run_python for binary .xlsx/.pdf/.zip), and finish with a concise summary naming each deliverable path.`,
+          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files: ${seededList || 'none'}\nSandbox Environment: custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all) and Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools (bash for python3/shell checks, write_file and edit_file for text/JSON/CSV/Markdown or python3 via bash for binary .xlsx/.pdf/.zip), verify calculations in code, write EVERY requested deliverable file to disk, and finish with a concise summary naming each deliverable path.`,
         },
       ];
 
@@ -521,7 +538,7 @@ export function ArtifactTestView({
           trace.push({
             step: trace.length + 1,
             direction: 'harness->orchestrator',
-            type: fnName === 'run_python' ? 'exec' : fnName,
+            type: fnName === 'bash' || fnName === 'run_python' ? 'exec' : fnName,
             summary: `${fnName}(${JSON.stringify(parsedArgs).slice(0, 90)})`,
             payload: { tool: fnName, arguments: parsedArgs, output: toolOutput.slice(0, 1200) },
           });
@@ -607,13 +624,13 @@ export function ArtifactTestView({
         messages.push(sanitizedMsg);
 
         if (toolCalls.length === 0) {
-          const candidateText = (msg.content || '').trim();
+          const candidateText = stripThinkText(msg.content || '');
           if (!candidateText && emptyNudges < 1 && turn < maxTurns - 1) {
             emptyNudges++;
             messages.push({
               role: 'user',
               content:
-                'Your previous response was empty (likely truncated). Issue a concrete tool call (write_file or run_python) to write the required deliverable(s), or return your concise final summary.',
+                'Your previous response was empty (likely truncated). Issue a concrete tool call (bash, write_file, or edit_file) to write the required deliverable(s), or return your concise final summary.',
             });
             continue;
           }
@@ -622,7 +639,7 @@ export function ArtifactTestView({
             messages.push({
               role: 'user',
               content:
-                'WARNING: 0 new/modified deliverable files exist in the workspace yet. Do NOT stop with text only — use write_file or run_python right now to write every required deliverable file to disk.',
+                'WARNING: 0 new/modified deliverable files exist in the workspace yet. Do NOT stop with text only — use write_file or bash right now to write every required deliverable file to disk.',
             });
             continue;
           }
@@ -638,7 +655,7 @@ export function ArtifactTestView({
           messages.push({
             role: 'user',
             content:
-              'FINAL DELIVERABLE FLUSH: No deliverable file has been written to disk yet. Immediately call write_file or run_python right now to write the required deliverable file(s) using your computed results.',
+              'FINAL DELIVERABLE FLUSH: No deliverable file has been written to disk yet. Immediately call write_file or bash right now to write the required deliverable file(s) using your computed results.',
           });
           const flushResp = await fetch(`${cleanEndpoint}/chat/completions`, {
             method: 'POST',
@@ -933,6 +950,37 @@ export function ArtifactTestView({
     setSavedToTracker(true);
   };
 
+  const handleRunSelfTest = async () => {
+    setRunning(true);
+    setNimProgress('Running custom-openai-harness verification & Serve Protocol v1 WebSocket test...');
+    setRunError(null);
+    setResult(null);
+    setSavedToTracker(false);
+    try {
+      const resp = await fetch('/api/harness/self-test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await safeReadJson<NimTestResult & { error?: string }>(resp, 'custom-openai harness self-test');
+      if (!resp.ok || !data.ok) {
+        setRunError(data.error || `Harness self-test failed (HTTP ${resp.status}).`);
+        return;
+      }
+      setResult(data);
+      setSelectedFailureCategory('None');
+      const preferred =
+        data.files.find((f) => f.path === 'output/report.txt') ||
+        data.files.find((f) => f.isDeliverable) ||
+        data.files[0];
+      setSelectedFilePath(preferred?.path || null);
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : 'Network error running custom-openai harness self-test.');
+    } finally {
+      setRunning(false);
+      setNimProgress(null);
+    }
+  };
+
   const activeFile =
     result?.files.find((f) => f.path === selectedFilePath) || result?.files[0] || null;
 
@@ -948,7 +996,7 @@ export function ArtifactTestView({
   return (
     <div className="space-y-6">
       {/* Server Key Readiness Notice */}
-      {!loadingStatus && !hfConfigured && (
+      {testBackend !== 'self-test' && !loadingStatus && !hfConfigured && (
         <div className="bg-[#111A2B] border border-amber-500/40 rounded-lg p-5 flex items-start gap-3">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div className="text-xs leading-relaxed">
@@ -958,7 +1006,8 @@ export function ArtifactTestView({
             <p className="text-slate-300 mt-1">
               Add <span className="font-mono text-slate-100">HF_TOKEN</span> in AI Studio{' '}
               <span className="font-medium text-slate-100">Settings → Secrets</span> with read access to{' '}
-              <span className="font-mono text-slate-100">google/physical-engineerings-last-exam</span> to stream dataset tasks.
+              <span className="font-mono text-slate-100">google/physical-engineerings-last-exam</span> to stream dataset tasks, or run the local{' '}
+              <span className="font-medium text-slate-100">custom-openai Harness Test</span>.
             </p>
           </div>
         </div>
@@ -973,8 +1022,9 @@ export function ArtifactTestView({
             </div>
             <p className="text-slate-300 mt-1">
               Add <span className="font-mono text-slate-100">NVIDIA_API_KEY</span> in AI Studio{' '}
-              <span className="font-medium text-slate-100">Settings → Secrets</span>, or switch to{' '}
-              <span className="font-medium text-slate-100">Local llama.cpp</span> mode below.
+              <span className="font-medium text-slate-100">Settings → Secrets</span>, switch to{' '}
+              <span className="font-medium text-slate-100">Local llama.cpp</span>, or run{' '}
+              <span className="font-medium text-slate-100">custom-openai Harness Test</span> without API keys.
             </p>
           </div>
         </div>
@@ -991,11 +1041,14 @@ export function ArtifactTestView({
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 mb-5 pb-4 border-b border-slate-800/80">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
-              Run 1 Task First ({testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})
+              {testBackend === 'self-test'
+                ? 'custom-openai Harness Verification Suite'
+                : `Run 1 Task First (${testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})`}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Validates tool calling, Python execution, and deliverable output by streaming a single dataset task from{' '}
-              <span className="font-mono text-slate-300">google/physical-engineerings-last-exam</span>.
+              {testBackend === 'self-test'
+                ? 'Validates custom-openai-harness against ple/kit/spec.py, serve.py tool calls, MCP discovery, remedy, compaction, cancel, and live Protocol v1 WebSocket frames.'
+                : 'Validates custom-openai tool calling (bash, read_file, write_file, edit_file) and deliverable output on a streamed dataset task.'}
             </p>
           </div>
 
@@ -1003,8 +1056,19 @@ export function ArtifactTestView({
             <div className="inline-flex p-0.5 bg-[#0B111E] border border-slate-800 rounded-md">
               <button
                 type="button"
+                onClick={() => setTestBackend('self-test')}
+                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                  testBackend === 'self-test'
+                    ? 'bg-amber-500 text-slate-950 font-semibold'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                custom-openai Harness Test
+              </button>
+              <button
+                type="button"
                 onClick={() => setTestBackend('nim')}
-                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                   testBackend === 'nim'
                     ? 'bg-amber-500 text-slate-950 font-semibold'
                     : 'text-slate-400 hover:text-slate-100'
@@ -1015,7 +1079,7 @@ export function ArtifactTestView({
               <button
                 type="button"
                 onClick={() => setTestBackend('llamacpp')}
-                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                   testBackend === 'llamacpp'
                     ? 'bg-amber-500 text-slate-950 font-semibold'
                     : 'text-slate-400 hover:text-slate-100'
@@ -1036,6 +1100,26 @@ export function ArtifactTestView({
             </button>
           </div>
         </div>
+
+        {testBackend === 'self-test' ? (
+          <div className="bg-[#0B111E] border border-slate-800/90 rounded-md p-4 text-xs text-slate-300 space-y-2">
+            <div className="font-semibold text-slate-100">
+              Target Suite: <span className="font-mono text-amber-400">custom-openai-harness/</span>{' '}
+              <span className="text-slate-500">·</span>{' '}
+              <span className="font-mono text-slate-300">ple/sample_submissions/custom-openai</span>
+            </div>
+            <p className="text-slate-400 leading-relaxed">
+              Runs <span className="font-mono text-slate-200">tests/test_custom_openai_harness.py</span> and{' '}
+              <span className="font-mono text-slate-200">tests/test_protocol_ws.mjs</span> locally on the Node + Python 3.11 server: verifies{' '}
+              <span className="font-mono text-slate-200">submission.yaml</span> against <span className="font-mono text-slate-200">ple/kit/spec.py</span>, exercises{' '}
+              <span className="font-mono text-slate-200">serve.py</span> (<span className="font-mono text-slate-200">bash</span>,{' '}
+              <span className="font-mono text-slate-200">read_file</span>, <span className="font-mono text-slate-200">write_file</span> w/ append,{' '}
+              <span className="font-mono text-slate-200">edit_file</span>, MCP HTTP proxy, 400 <span className="font-mono text-slate-200">remedy()</span>,{' '}
+              <span className="font-mono text-slate-200">compact()</span>, and <span className="font-mono text-slate-200">cancel</span>) plus a live WebSocket handshake.
+            </p>
+          </div>
+        ) : (
+        <>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           <div>
@@ -1119,6 +1203,15 @@ export function ArtifactTestView({
                   </button>
                 ))}
               </div>
+              <label className="mt-3 flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={fallbackOnOverload}
+                  onChange={(e) => setFallbackOnOverload(e.target.checked)}
+                  className="rounded border-slate-700 bg-[#0B111E] text-amber-500 focus:ring-amber-500"
+                />
+                <span>Auto-failover to lighter NIM models on HTTP 503 Overload</span>
+              </label>
             </div>
           ) : (
             <div className="space-y-3">
@@ -1208,8 +1301,17 @@ export function ArtifactTestView({
           </div>
         </div>
 
+        </>
+        )}
+
         <div className="mt-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pt-4 border-t border-slate-800/80">
-          {testBackend === 'nim' ? (
+          {testBackend === 'self-test' ? (
+            <div className="text-xs text-slate-400">
+              <span className="text-emerald-400 font-medium">Zero-secret local harness test</span>
+              <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+              <span>Python 3.11 + Node Serve Protocol v1 WebSocket + Streamable HTTP MCP</span>
+            </div>
+          ) : testBackend === 'nim' ? (
             <div className="text-xs text-slate-400">
               Secrets:{' '}
               <span className={status?.configured ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
@@ -1236,14 +1338,23 @@ export function ArtifactTestView({
 
           <button
             type="button"
-            onClick={testBackend === 'nim' ? handleRunNimTest : handleRunLlamaTest}
-            disabled={running || !hfConfigured || (testBackend === 'nim' && !status?.configured)}
+            onClick={() => {
+              if (testBackend === 'self-test') void handleRunSelfTest();
+              else if (testBackend === 'nim') void handleRunNimTest();
+              else void handleRunLlamaTest();
+            }}
+            disabled={
+              running ||
+              (testBackend !== 'self-test' && (!hfConfigured || (testBackend === 'nim' && !status?.configured)))
+            }
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
           >
             <Play className="w-3.5 h-3.5" />
             <span>
               {running
-                ? nimProgress || 'Running 1-Task Agent Loop...'
+                ? nimProgress || 'Running...'
+                : testBackend === 'self-test'
+                ? 'Run custom-openai Harness Test'
                 : testBackend === 'nim'
                 ? 'Run 1-Artifact Test (NIM)'
                 : 'Run 1-Artifact Test (llama.cpp)'}
@@ -1253,8 +1364,44 @@ export function ArtifactTestView({
       </div>
 
       {runError && (
-        <div className="bg-[#111A2B] border border-red-500/40 rounded-lg p-4 text-xs text-red-300 font-mono whitespace-pre-wrap">
-          {runError}
+        <div className="bg-[#111A2B] border border-red-500/40 rounded-lg p-4 space-y-3">
+          <div className="text-xs text-red-300 font-mono whitespace-pre-wrap">{runError}</div>
+          {(runError.includes('503') || runError.includes('Overloaded') || runError.includes('429')) && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
+              {testBackend === 'nim' && (
+                <button
+                  type="button"
+                  onClick={() => void handleRunNimTest()}
+                  disabled={running}
+                  className="px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-100 rounded-md whitespace-nowrap shrink-0"
+                >
+                  Retry NIM Test
+                </button>
+              )}
+              {testBackend === 'nim' && selectedModel !== 'nvidia/nemotron-3.5-lightning-30b-a3b' && (
+                <button
+                  type="button"
+                  onClick={() => void handleRunNimTest('nvidia/nemotron-3.5-lightning-30b-a3b')}
+                  disabled={running}
+                  className="px-3 py-1.5 text-xs font-medium bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded-md whitespace-nowrap shrink-0"
+                >
+                  Try nemotron-3.5-lightning-30b-a3b
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setTestBackend('self-test');
+                  setRunError(null);
+                  void handleRunSelfTest();
+                }}
+                disabled={running}
+                className="px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-amber-300 rounded-md whitespace-nowrap shrink-0"
+              >
+                Run custom-openai Harness Test (Local)
+              </button>
+            </div>
+          )}
         </div>
       )}
 

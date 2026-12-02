@@ -125,6 +125,25 @@ export const WORKBENCH_PRESETS: Array<{
   patch: Partial<SubmissionConfig>;
 }> = [
   {
+    id: 'custom-openai-gpt-oss',
+    label: 'Custom OpenAI (gpt-oss 120B)',
+    subtitle: 'ple/custom-openai · 90k compact · MCP auto',
+    patch: {
+      name: 'custom-openai',
+      architecture: 'custom-openai',
+      providerRoute: 'google-cloud',
+      executionPattern: 'docker-host',
+      modelId: 'google-cloud/gpt-oss-120b',
+      baseUrl: 'http://127.0.0.1:4000',
+      apiKeyEnvVar: 'MODEL_API_KEY',
+      enablePromptCaching: false,
+      omitSamplingParams: false,
+      maxTokens: 32000,
+      thinkingLevel: 'high',
+      includeDotEnv: false,
+    },
+  },
+  {
     id: 'official-claude',
     label: 'Official Claude Opus 5.5',
     subtitle: 'Modular Python · Docker Host · Vertex Proxy',

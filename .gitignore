@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+.aistudio/
+__pycache__/
+*.pyc
+*.bundle
+ple/
+ple/.git
+

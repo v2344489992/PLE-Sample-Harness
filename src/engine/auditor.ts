@@ -339,9 +339,20 @@ const OFFICIAL_GOOGLE_CLOUD_MODELS = new Set([
       ruleSource: 'kit check',
       title: 'Pi Template task-tools.ts is a stub in this generator',
       detail:
-        'Modular Python ships the full WebSocket TaskBridge + MCP + chunked file loop. Pi Template generates a placeholder task-tools.ts unless replaced with the official submission-template Pi adapter.',
+        'Custom OpenAI and Modular Python ship full WebSocket TaskBridge + MCP + chunked file loops. Pi Template generates a placeholder task-tools.ts unless replaced with the official submission-template Pi adapter.',
       remediation:
-        'Use Modular Python for turnkey evaluation, or replace task-tools.ts with the official submission-template implementation before running kit check.',
+        'Use Custom OpenAI or Modular Python for turnkey evaluation, or replace task-tools.ts with the official submission-template implementation before running kit check.',
+      focusSection: 'identity',
+    });
+  } else if (config.architecture === 'custom-openai') {
+    findings.push({
+      id: 'custom-openai-ready',
+      severity: 'pass',
+      ruleSource: 'kit check',
+      title: 'PLE-hardened custom-openai harness layout ready',
+      detail:
+        'Ships serve.py (bash, read_file, write_file, edit_file, inspect_artifact, pin_state, verification gate, dynamic reasoning_effort, adaptive MCP, remedy, compaction) over taskbridge.py with Apache-2.0 LICENSE.',
+      remediation: 'No action needed.',
       focusSection: 'identity',
     });
   }
