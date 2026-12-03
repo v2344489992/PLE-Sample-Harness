@@ -1186,7 +1186,9 @@ class Agent:
       raw = raw[5:]
     elif raw.startswith("/"):
       return None
-    clean = posixpath.normpath(raw.lstrip("./"))
+    while raw.startswith("./"):
+      raw = raw[2:]
+    clean = posixpath.normpath(raw.lstrip("/"))
     if clean.startswith("..") or clean == ".":
       return None
     if any(clean == p.rstrip("/") or clean.startswith(p) for p in INTERNAL_PREFIXES):
@@ -1197,8 +1199,8 @@ class Agent:
     clean = self._normalize_rel_path(path)
     if not clean:
       return
-    if path not in self.written_paths:
-      self.written_paths.append(path)
+    if clean not in self.written_paths:
+      self.written_paths.append(clean)
     if clean not in self.manifest_deliverables:
       self.manifest_deliverables.append(clean)
 
@@ -1265,6 +1267,22 @@ class Agent:
       await self.session.write_file(self.path(".ple_state/ple_snap.py"), SNAPSHOT_HELPER_PY)
       await self.session.write_file(self.path(".ple_state/render_view.py"), RENDER_VIEW_HELPER_PY)
       await self.session.write_file(self.path(".ple_state/manifest.json"), manifest_init)
+      init_scan_py = (
+          "import json, os\n"
+          "snap = {}\n"
+          "for r, ds, fs in os.walk('.'):\n"
+          "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'ple_tool_outputs']\n"
+          "  for fn in sorted(fs):\n"
+          "    if fn.startswith('.'): continue\n"
+          "    p = os.path.relpath(os.path.join(r, fn), '.').replace('\\\\', '/')\n"
+          "    try:\n"
+          "      st = os.lstat(p)\n"
+          "      snap[p] = [st.st_size, round(st.st_mtime, 3)]\n"
+          "    except OSError: pass\n"
+          "os.makedirs('.ple_state', exist_ok=True)\n"
+          "json.dump(snap, open('.ple_state/initial_files.json', 'w', encoding='utf-8'))\n"
+      )
+      await self.session.exec(f"python3 -c {shlex.quote(init_scan_py)}", 10)
       for rel, tpl in (
           (".ple_state/precedence.md", "# Document Precedence & Superseding Revisions\n- TBD\n"),
           (".ple_state/facts_register.json", "{}\n"),
@@ -1427,6 +1445,20 @@ class Agent:
         "      fe = check_format(p)\n"
         "      if fe: format_errors.append(fe)\n"
         "missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]\n"
+        "discovered = []\n"
+        "if os.path.isfile('.ple_state/initial_files.json'):\n"
+        "  try: base_snap = json.load(open('.ple_state/initial_files.json', encoding='utf-8'))\n"
+        "  except Exception: base_snap = {}\n"
+        "  for r, ds, fs in os.walk('.'):\n"
+        "    ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'ple_tool_outputs']\n"
+        "    for fn in sorted(fs):\n"
+        "      if fn.startswith('.'): continue\n"
+        "      p = os.path.relpath(os.path.join(r, fn), '.').replace('\\\\', '/')\n"
+        "      if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) <= 0: continue\n"
+        "      st = os.lstat(p)\n"
+        "      prev = base_snap.get(p)\n"
+        "      if prev is None or prev[0] != st.st_size or abs(prev[1] - round(st.st_mtime, 3)) > 0.05:\n"
+        "        discovered.append(p)\n"
         "verify_status = 'not_present'\n"
         "verify_out = ''\n"
         "if os.path.isfile('.ple_state/verify.py'):\n"
@@ -1438,6 +1470,7 @@ class Agent:
         "hard_pass = not missing and not symlinks and not format_errors and (verify_status in ('not_present', 'pass'))\n"
         "print('FILES:\\n' + ('\\n'.join(rows[:60]) or '(none)'))\n"
         "print('TRACKED_ISSUES:', json.dumps(missing))\n"
+        "print('DISCOVERED_FILES:', json.dumps(discovered))\n"
         "print('SYMLINKS:', json.dumps(symlinks))\n"
         "print('FORMAT_ERRORS:', json.dumps(format_errors))\n"
         "print('VERIFY_PY:', verify_status)\n"
@@ -1451,6 +1484,12 @@ class Agent:
       for line in out.splitlines():
         if line.startswith("GATE_PASS:"):
           passed = line.split(":", 1)[1].strip() == "true"
+        elif line.startswith("DISCOVERED_FILES:"):
+          try:
+            for dpath in json.loads(line.split(":", 1)[1].strip()):
+              self._track_deliverable_path(dpath)
+          except ValueError:
+            pass
       self._last_gate_passed = passed
       if passed:
         verify_ran = "VERIFY_PY: pass" in out
@@ -2275,8 +2314,16 @@ class Agent:
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
     try:
       if name == "mcp_call":
-        name, args = str(args.get("tool", "")), args.get("arguments") or {}
-        args = json.loads(args) if isinstance(args, str) else args
+        name = str(args.get("tool") or "").strip()
+        raw_call_args = args.get("arguments")
+        if raw_call_args is None:
+          args = {}
+        elif isinstance(raw_call_args, str):
+          args = json.loads(raw_call_args or "{}")
+        else:
+          args = raw_call_args
+        if not isinstance(args, dict):
+          return "error: mcp_call arguments must be a JSON object"
         if name not in self.mcp:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.mcp:

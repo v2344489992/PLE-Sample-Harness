@@ -314,6 +314,8 @@ async function classifyFailureWithModel(params: {
 const TOOL_RESULT_CHARS = 30_000;
 const KEEP_RECENT_RESULTS = 12;
 const COMPACT_CHAR_THRESHOLD = 360_000;
+const DEFAULT_MAX_TURNS = 80;
+const MAX_CUMULATIVE_TOKENS = 3_000_000;
 const IMAGE_PRUNE_TURNS = 4;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_REPEAT_FAILURES = 3;
@@ -395,7 +397,11 @@ function stripThinkBlocks(text: string): string {
     .trim();
 }
 
-function compactOldToolResults(messages: Array<Record<string, unknown>>, force: boolean = false): number {
+function compactOldToolResults(
+  messages: Array<Record<string, unknown>>,
+  force: boolean = false,
+  keepRecent: number = KEEP_RECENT_RESULTS
+): number {
   const assistantIndices: number[] = [];
   const toolIndices: number[] = [];
   for (let i = 2; i < messages.length; i++) {
@@ -422,7 +428,7 @@ function compactOldToolResults(messages: Array<Record<string, unknown>>, force: 
       if (changed) m.content = nextParts;
     }
   }
-  const target = force ? toolIndices : toolIndices.slice(0, Math.max(0, toolIndices.length - KEEP_RECENT_RESULTS));
+  const target = force ? toolIndices : toolIndices.slice(0, Math.max(0, toolIndices.length - keepRecent));
   for (const idx of target) {
     const content = String(messages[idx]?.content ?? '');
     if (content.length > 600) {
@@ -798,16 +804,53 @@ async function extractDeliverableTextSnippet(
   const ext = path.extname(relPath).toLowerCase();
   if (ext === '.pdf' || ext === '.docx' || ext === '.xlsx') {
     const pyExtract = `
-import os, sys, zipfile, xml.etree.ElementTree as ET
+import os, re, sys, zipfile, zlib, xml.etree.ElementTree as ET
 p = sys.argv[1]
 ext = os.path.splitext(p)[1].lower()
+def stdlib_pdf_extract(path, max_pages=25):
+    data = open(path, 'rb').read()
+    pages = len(re.findall(rb'/Type\\s*/Page\\b(?!s)', data))
+    chunks = []
+    for m in re.finditer(rb'stream\\r?\\n(.*?)\\r?\\n?endstream', data, re.S):
+        raw = m.group(1)
+        try:
+            dec = zlib.decompress(raw)
+        except Exception:
+            dec = raw
+        text_src = dec.decode('latin-1', 'replace')
+        for bt in re.findall(r'BT\\b(.*?)\\bET', text_src, re.S):
+            parts = []
+            for lit in re.findall(r'\\(((?:\\\\.|[^\\\\()])*)\\)', bt):
+                s = lit.replace('\\\\(', '(').replace('\\\\)', ')').replace('\\\\\\\\', '\\\\').replace('\\\\n', '\\n').replace('\\\\r', ' ').replace('\\\\t', ' ')
+                parts.append(s)
+            if parts:
+                chunks.append(''.join(parts))
+        if not chunks:
+            ascii_runs = re.findall(r'[A-Za-z0-9][A-Za-z0-9 ,.;:/()_%+-]{12,}', text_src)
+            if ascii_runs:
+                chunks.extend(ascii_runs[:80])
+    out = '\\n'.join(c.strip() for c in chunks if c.strip())
+    return f'[stdlib PDF parse: ~{max(1, pages)} page(s)]\\n' + out
 if ext == '.pdf':
-    try:
-        from pypdf import PdfReader
-        r = PdfReader(p)
-        print('\\n'.join((page.extract_text() or '') for page in r.pages[:25]))
-    except Exception as e:
-        print(f'[PDF extract error: {e}]')
+    extracted = ''
+    for mod in ('pypdf', 'PyPDF2', 'fitz'):
+        try:
+            m = __import__(mod)
+            if mod in ('pypdf', 'PyPDF2'):
+                r = m.PdfReader(p)
+                extracted = '\\n'.join((page.extract_text() or '') for page in r.pages[:25])
+            else:
+                doc = m.open(p)
+                extracted = '\\n'.join(doc[i].get_text() for i in range(min(len(doc), 25)))
+            break
+        except Exception:
+            pass
+    if not extracted.strip():
+        try:
+            extracted = stdlib_pdf_extract(p, 25)
+        except Exception as e:
+            extracted = f'[PDF extract error: {e}]'
+    print(extracted)
 elif ext in ('.docx', '.xlsx'):
     try:
         with zipfile.ZipFile(p) as z:
@@ -952,14 +995,29 @@ async function gradeTaskDeliverables(params: {
     let verifierExitCode = -1;
     const testShPath = path.join(verifierTestsDir, 'test.sh');
     if (fs.existsSync(testShPath)) {
+      const verifierFilesystemDir = fs.existsSync(path.join(verifierAppDir, 'filesystem'))
+        ? path.join(verifierAppDir, 'filesystem')
+        : fs.existsSync(path.join(verifierAppDir, 'files'))
+        ? path.join(verifierAppDir, 'files')
+        : verifierAppDir;
       const rawScript = fs.readFileSync(testShPath, 'utf8');
       const patchedScript = rawScript
         .replace(/\/logs\/verifier/g, verifierLogsDir)
         .replace(/\/logs\/agent/g, verifierAgentDir)
         .replace(/(?<![A-Za-z0-9_])\/tests(?=\/|\b)/g, verifierTestsDir)
+        .replace(/(?<![A-Za-z0-9_])\/filesystem(?=\/|\b)/g, verifierFilesystemDir)
         .replace(/(?<![A-Za-z0-9_])\/app(?=\/|\b)/g, verifierAppDir);
       const runnerSh = path.join(verifierRoot, 'run_verifier.sh');
       fs.writeFileSync(runnerSh, patchedScript, { mode: 0o755 });
+
+      const verifierBinDir = path.join(verifierRoot, 'bin');
+      fs.mkdirSync(verifierBinDir, { recursive: true });
+      try {
+        const py3Bin = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
+        fs.symlinkSync(py3Bin, path.join(verifierBinDir, 'python'));
+      } catch {
+        // symlink optional
+      }
 
       try {
         const { stdout, stderr } = await execFileAsync('bash', [runnerSh], {
@@ -968,6 +1026,7 @@ async function gradeTaskDeliverables(params: {
           maxBuffer: 4 * 1024 * 1024,
           env: {
             ...process.env,
+            PATH: `${verifierBinDir}:${process.env.PATH || ''}`,
             PYTHONPATH: extraPythonPath,
             VERIFIER_DIR: verifierLogsDir,
             TEST_DIR: verifierTestsDir,
@@ -976,7 +1035,7 @@ async function gradeTaskDeliverables(params: {
               ? {
                   JUDGE_BASE_URL: 'https://integrate.api.nvidia.com/v1',
                   JUDGE_API_KEY: apiKey,
-                  JUDGE_MODEL: modelName || 'nvidia/nemotron-3-ultra-550b-a55b',
+                  JUDGE_MODEL: modelName || 'nvidia/nemotron-3.5-super-vl-120b-a12b',
                   OPENAI_BASE_URL: 'https://integrate.api.nvidia.com/v1',
                   OPENAI_API_KEY: apiKey,
                 }
@@ -1033,53 +1092,87 @@ async function gradeTaskDeliverables(params: {
     const cmdMatch = verifierOutput.match(/([A-Za-z0-9_.-]+): command not found/i);
     const missingDep = modMatch?.[1] || cmdMatch?.[1] || '';
 
+    const judgeErrors: string[] = [];
     if (criteriaFiles.length > 0 && apiKey) {
       try {
-        const criteriaText = fs.readFileSync(criteriaFiles[0], 'utf8').slice(0, 14000);
+        const criteriaText = fs.readFileSync(criteriaFiles[0], 'utf8').slice(0, 24000);
+        const delivPriority = (p: string): number => {
+          const lower = p.toLowerCase();
+          if (lower.startsWith('filesystem/') || lower.startsWith('output/') || lower.startsWith('deliverables/')) return 0;
+          if (/\.(docx|xlsx|xlsm|pdf|md|json|csv|txt)$/.test(lower) && !lower.includes('docprops/') && !lower.includes('_rels/')) return 1;
+          return 2;
+        };
+        const prioritizedDeliverables = [...deliverables].sort((a, b) => delivPriority(a.path) - delivPriority(b.path));
         const extractedDeliverables: Array<{ path: string; excerpt: string }> = [];
-        for (const deliv of deliverables.slice(0, 6)) {
+        for (const deliv of prioritizedDeliverables.slice(0, 8)) {
           const excerpt = await extractDeliverableTextSnippet(verifierAppDir, deliv.path, extraPythonPath);
           extractedDeliverables.push({
             path: deliv.path,
-            excerpt: excerpt || deliv.content.slice(0, 6000),
+            excerpt: (excerpt || deliv.content).slice(0, 4500),
           });
         }
 
-        const judgeResp = await callNimChatWithBackoff(
-          apiKey,
-          {
-            model: modelName || 'nvidia/nemotron-3-ultra-550b-a55b',
-            messages: [
-              {
-                role: 'system',
-                content:
-                  'You are a strict engineering benchmark grader. Evaluate the produced deliverables against EVERY item in criteria.json. Return ONLY valid JSON matching: {"criteriaResults":[{"id":"...","description":"...","passed":true,"points":1,"maxPoints":1,"reason":"concise justification"}],"summary":"1 sentence"}. Do not give credit for missing calculations, wrong values, or unaddressed requirements.',
-              },
-              {
-                role: 'user',
-                content: JSON.stringify({
-                  taskId,
-                  instruction: instruction.slice(0, 2500),
-                  criteriaJson: criteriaText,
-                  deliverables: extractedDeliverables,
-                  finalMessage: finalMessage.slice(0, 2500),
-                  partialVerifierOutput: verifierOutput.slice(0, 1200),
-                }),
-              },
-            ],
-            max_tokens: 2048,
-            temperature: 0,
-          },
-          { maxAttempts: 4, timeoutMs: 60000 }
+        const judgeCandidates = Array.from(
+          new Set(
+            [
+              'nvidia/nemotron-3-ultra-550b-a55b',
+              modelName && modelName.includes('/') ? modelName : undefined,
+              'nvidia/nemotron-3.5-super-vl-120b-a12b',
+              'nvidia/nemotron-3.5-lightning-30b-a3b',
+            ].filter(Boolean) as string[]
+          )
         );
 
-        if (judgeResp.ok) {
-          const jData = (await judgeResp.json()) as {
-            choices?: Array<{ message?: { content?: string | null } }>;
-          };
-          const raw = (jData.choices?.[0]?.message?.content || '').trim();
-          const m = raw.match(/\{[\s\S]*\}/);
-          if (m) {
+        for (const judgeModel of judgeCandidates) {
+          try {
+            const judgeResp = await callNimChatWithBackoff(
+              apiKey,
+              {
+                model: judgeModel,
+                messages: [
+                  {
+                    role: 'system',
+                    content:
+                      'You are a strict engineering benchmark grader. Keep internal reasoning very brief and IMMEDIATELY return ONLY valid compact JSON (no prose or markdown outside JSON) matching: {"criteriaResults":[{"id":"...","description":"short","passed":true,"points":1,"maxPoints":1,"reason":"1 short sentence"}],"summary":"1 sentence"}. Evaluate every criterion in criteriaJson against deliverables and finalMessage.',
+                  },
+                  {
+                    role: 'user',
+                    content: JSON.stringify({
+                      taskId,
+                      instruction: instruction.slice(0, 2500),
+                      criteriaJson: criteriaText,
+                      deliverables: extractedDeliverables,
+                      finalMessage: finalMessage.slice(0, 5000),
+                    }),
+                  },
+                ],
+                max_tokens: 4096,
+                temperature: 0,
+              },
+              { maxAttempts: 2, timeoutMs: 90000 }
+            );
+
+            if (!judgeResp.ok) {
+              const errTxt = await judgeResp.text().catch(() => '');
+              judgeErrors.push(`${judgeModel} HTTP ${judgeResp.status}${errTxt ? `: ${errTxt.slice(0, 80)}` : ''}`);
+              continue;
+            }
+            const jData = (await judgeResp.json()) as {
+              choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
+            };
+            const rawContent = (
+              jData.choices?.[0]?.message?.content ||
+              jData.choices?.[0]?.message?.reasoning_content ||
+              ''
+            )
+              .replace(/```(?:json)?/gi, '')
+              .replace(/```/g, '')
+              .trim();
+            const m = rawContent.match(/\{[\s\S]*\}/);
+            if (!m) {
+              judgeErrors.push(`${judgeModel} non-JSON (${rawContent.slice(0, 80)})`);
+              continue;
+            }
             const parsed = JSON.parse(m[0]) as {
               criteriaResults?: Array<{
                 id?: string;
@@ -1121,20 +1214,26 @@ async function gradeTaskDeliverables(params: {
                 reward: Number((score * rewardScale).toFixed(4)),
                 rewardScale,
                 mode: 'nim-rubric',
-                detail: `Provisional NIM rubric grade (${passedCount}/${normalized.length} criteria passed against tests/grader/criteria.json${
+                detail: `Provisional NIM rubric grade (${passedCount}/${normalized.length} criteria passed against tests/grader/criteria.json via ${judgeModel}${
                   missingDep ? `; native verifier lacked '${missingDep}'` : ''
                 }).`,
                 criteriaResults: normalized,
                 verifierOutput: verifierOutput.slice(0, 1500),
               };
             }
+            judgeErrors.push(`${judgeModel} empty criteriaResults`);
+          } catch (candidateErr) {
+            judgeErrors.push(
+              `${judgeModel}: ${candidateErr instanceof Error ? candidateErr.message : String(candidateErr)}`
+            );
           }
         }
-      } catch {
-        // fall through to docker-required outcome
+      } catch (outerErr) {
+        judgeErrors.push(outerErr instanceof Error ? outerErr.message : String(outerErr));
       }
     }
 
+    const rubricErrNote = judgeErrors.length > 0 ? ` (Rubric fallback errors: ${judgeErrors.join(' | ')})` : '';
     return {
       status: 'docker-required',
       score: null,
@@ -1142,8 +1241,8 @@ async function gradeTaskDeliverables(params: {
       rewardScale,
       mode: gradingMode || 'docker',
       detail: missingDep
-        ? `Requires Docker task container to grade (missing '${missingDep}' in web sandbox). Run 'uv run python eval/run.py' locally and import results.json.`
-        : `Task verifier exited (${verifierExitCode}) without reward.txt in web sandbox. Run 'uv run python eval/run.py' locally and import results.json.`,
+        ? `Requires Docker task container to grade (missing '${missingDep}' in web sandbox). Run 'uv run python eval/run.py' locally and import results.json.${rubricErrNote}`
+        : `Task verifier exited (${verifierExitCode}) without reward.txt in web sandbox. Run 'uv run python eval/run.py' locally and import results.json.${rubricErrNote}`,
       verifierOutput: verifierOutput.slice(0, 2000),
     };
   } finally {
@@ -1519,14 +1618,71 @@ elif ext == '.ifc':
         if m: cnt[m.group(1)] = cnt.get(m.group(1), 0) + 1
     print(f'IFC {p}: top entities={sorted(cnt.items(), key=lambda x:x[1], reverse=True)[:20]}')
 elif ext == '.pdf':
-    try:
-        from pypdf import PdfReader
-        r = PdfReader(p)
-        print(f'PDF {p}: pages={len(r.pages)}')
-        for i, pg in enumerate(r.pages[:max_pages], 1):
-            print(f'--- PAGE {i} ---\\n' + (pg.extract_text() or ''))
-    except Exception as e:
-        print(f'PDF inspect note: {e}')
+    extracted = ''
+    for mod in ('pypdf', 'PyPDF2', 'fitz', 'pdfplumber'):
+        try:
+            m = __import__(mod)
+            if mod in ('pypdf', 'PyPDF2'):
+                r = m.PdfReader(p)
+                lines = [f'PDF {p}: pages={len(r.pages)}']
+                for i, pg in enumerate(r.pages[:max_pages], 1):
+                    lines.append(f'--- PAGE {i} ---\\n' + (pg.extract_text() or ''))
+                extracted = '\\n'.join(lines)
+            elif mod == 'fitz':
+                doc = m.open(p)
+                lines = [f'PDF {p}: pages={len(doc)}']
+                for i in range(min(len(doc), max_pages)):
+                    lines.append(f'--- PAGE {i+1} ---\\n' + doc[i].get_text())
+                extracted = '\\n'.join(lines)
+            elif mod == 'pdfplumber':
+                with m.open(p) as doc:
+                    lines = [f'PDF {p}: pages={len(doc.pages)}']
+                    for i, pg in enumerate(doc.pages[:max_pages], 1):
+                        lines.append(f'--- PAGE {i} ---\\n' + (pg.extract_text() or ''))
+                    extracted = '\\n'.join(lines)
+            break
+        except Exception:
+            pass
+    if not extracted.strip():
+        try:
+            import zlib
+            pages = len(re.findall(rb'/Type\\s*/Page\\b(?!s)', data))
+            chunks = []
+            for m in re.finditer(rb'stream\\r?\\n(.*?)\\r?\\n?endstream', data, re.S):
+                raw_stream = m.group(1)
+                try:
+                    dec = zlib.decompress(raw_stream)
+                except Exception:
+                    dec = raw_stream
+                src_txt = dec.decode('latin-1', 'replace')
+                stream_parts = []
+                for bt in re.findall(r'BT\\b(.*?)\\bET', src_txt, re.S):
+                    lit_parts = []
+                    for lit in re.findall(r'\\(((?:\\\\.|[^\\\\()])*)\\)', bt):
+                        s = lit.replace('\\\\(', '(').replace('\\\\)', ')').replace('\\\\\\\\', '\\\\').replace('\\\\n', '\\n').replace('\\\\r', ' ').replace('\\\\t', ' ')
+                        lit_parts.append(s)
+                    if lit_parts:
+                        stream_parts.append(''.join(lit_parts))
+                if stream_parts:
+                    chunks.append('\\n'.join(stream_parts))
+            if not chunks:
+                for m in re.finditer(rb'stream\\r?\\n(.*?)\\r?\\n?endstream', data, re.S):
+                    raw_stream = m.group(1)
+                    try:
+                        dec = zlib.decompress(raw_stream)
+                    except Exception:
+                        dec = raw_stream
+                    runs = re.findall(r'[A-Za-z0-9][A-Za-z0-9 ,.;:/()_%+-]{12,}', dec.decode('latin-1', 'replace'))
+                    if runs:
+                        chunks.append('\\n'.join(runs[:80]))
+            body = '\\n\\n'.join(c.strip() for c in chunks if c.strip())
+            if body:
+                extracted = f'PDF {p}: pages~={max(1, pages)} (stdlib FlateDecode/stream parse)\\n' + body[:24000]
+            else:
+                extracted = f'PDF {p}: pages~={max(1, pages)} (no uncompressed text streams extracted; inspect raw bytes or render if image-scanned).'
+        except Exception as e:
+            extracted = f'PDF inspect note: {e}'
+    print(extracted)
 elif ext in ('.csv', '.tsv'):
     rows = list(csv.reader(io.StringIO(data.decode('utf-8','replace')), delimiter='\\t' if ext=='.tsv' else ','))
     print(f'Tabular {p}: {len(rows)} rows')
@@ -1588,7 +1744,7 @@ interface SandboxSession {
   createdAt: number;
 }
 
-const SANDBOX_TTL_MS = 15 * 60 * 1000;
+const SANDBOX_TTL_MS = 45 * 60 * 1000;
 const sandboxSessions = new Map<string, SandboxSession>();
 
 function cleanupExpiredSandboxes() {
@@ -1743,6 +1899,7 @@ async function runApp() {
     httpStatus: number;
     turnsUsed: number;
     maxTurns: number;
+    tokensUsed?: number;
     statusMessage?: string;
     trace: NimTraceEntry[];
     error?: string;
@@ -1750,7 +1907,7 @@ async function runApp() {
     createdAt: number;
   }
 
-  const NIM_JOB_TTL_MS = 20 * 60 * 1000;
+  const NIM_JOB_TTL_MS = 45 * 60 * 1000;
   const nimJobs = new Map<string, NimTestJob>();
 
   const cleanupExpiredNimJobs = () => {
@@ -1851,10 +2008,24 @@ async function runApp() {
         : ` (streamed ${streamed.workspaceFiles.length} workspace file(s) from ${HF_DATASET_REPO})`;
 
       const initialSnapshots = snapshotDirectory(tempWorkdir);
+      const dirCounts = new Map<string, number>();
+      for (const f of streamed.workspaceFiles) {
+        const segs = f.relPath.split('/');
+        const bucket = segs.length > 2 ? `${segs[0]}/${segs[1]}` : segs.length > 1 ? segs[0] : '.';
+        dirCounts.set(bucket, (dirCounts.get(bucket) || 0) + 1);
+      }
+      const dirSummary = Array.from(dirCounts.entries())
+        .map(([dir, cnt]) => `${dir}/ (${cnt})`)
+        .join(', ');
       const seededPreviewList = streamed.workspaceFiles
-        .slice(0, 40)
+        .slice(0, 35)
         .map((f) => `${f.relPath} (${f.size} B)`)
         .join(', ');
+      const hasFilesDir = streamed.workspaceFiles.some((f) => f.relPath.startsWith('files/'));
+      const hasMcpServers =
+        /\[\[environment\.mcp_servers\]\]/i.test(streamed.taskToml) ||
+        /openproject|mcp_servers/i.test(effectiveInstruction) ||
+        streamed.workspaceFiles.some((f) => f.relPath.startsWith('tools/.apps_data/'));
 
       // Initialize .ple_state/, .ple_snapshots/, and probe Python/CLI engineering stack
       const candidateDeliverables = extractCandidateDeliverables(effectiveInstruction);
@@ -1896,14 +2067,21 @@ async function runApp() {
           { cwd: tempWorkdir, timeout: 10000, shell: false }
         );
         const caps = JSON.parse(capOut.trim() || '{}') as { libs?: string[]; bins?: string[] };
-        capabilitySummary = `- Python libs: ${(caps.libs || []).join(', ') || 'stdlib only'}\n- CLI utilities: ${
+        capabilitySummary = `- Python libs: ${(caps.libs || []).join(', ') || 'stdlib only (use zipfile + xml.etree.ElementTree for .docx/.xlsx, inspect_artifact for PDFs)'}\n- CLI utilities: ${
           (caps.bins || []).join(', ') || 'none'
         }`;
       } catch {
         // non-fatal probe fallback
       }
 
-      const baseUserPrompt = `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files (${streamed.workspaceFiles.length}): ${seededPreviewList || 'none'}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state) and offline execution.\n${capabilitySummary}\nTask Instruction:\n${effectiveInstruction}\n\nHow to execute:\n- Phase 0 Triage: Inspect workspace files (inspect_artifact with render_visual=true for images/CAD/PDFs) and call pin_state early to store governing requirements, precedence, facts_register, and checklist in .ple_state/ (preserved across compaction).\n- Verification: Write calculations via Python in bash, create .ple_state/verify.py as a self-check, ensure zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), keep every deliverable as a regular non-symlink file, and finish with a concise summary naming each deliverable path.`;
+      const filesDirHint = hasFilesDir
+        ? '\nWorkspace Mapping Note: Task input folders (e.g. Correspondence/, Contracts/, Commissioning/, Equipment/, Standards/) are located under `files/` in this workdir (e.g. `files/Correspondence/...`). Save `/filesystem/...` deliverables to relative `filesystem/...`.'
+        : '';
+      const offlineMcpHint = hasMcpServers
+        ? '\nOffline Sandbox Note: Live Docker MCP services (such as OpenProject/Word at 127.0.0.1:8000/mcp/) are NOT running in this dataset-only web sandbox. Do NOT waste turns trying to start Docker or curl localhost:8000. Generate all required file deliverables directly via Python stdlib (zipfile/xml for .docx/.xlsx) and record any requested MCP action (e.g., an OpenProject work package) to `output/mcp_actions.json` or `output/openproject_work_package.md` while noting the offline MCP environment in your final answer.'
+        : '';
+
+      const baseUserPrompt = `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nWorkspace folders (${streamed.workspaceFiles.length} files): ${dirSummary || 'none'}\nSample files: ${seededPreviewList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state) and offline execution.\n${capabilitySummary}\nTurn & Token Budget: ${job.maxTurns} turns max (up to 3M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial complete deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nHow to execute:\n- Phase 0 Triage: Target only the relevant files using bash/find and inspect_artifact (use inspect_artifact for PDFs/DOCX/XLSX/DXF; do not batch-read unrelated site folders), and call pin_state early to store governing requirements and deliverable paths in .ple_state/.\n- Verification: Write calculations via Python in bash, ensure zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), keep every deliverable as a regular non-symlink file, and finish with a concise summary naming each deliverable path.`;
 
       const rebuildPinnedUserMessage = () => {
         if (messages.length < 2) return;
@@ -2141,16 +2319,42 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       let turnsUsed = 0;
       let emptyNudges = 0;
       let noDeliverableNudgeUsed = false;
+      let tokenBudgetWarned = false;
+      let finalHead = '';
       let outputParam: 'max_completion_tokens' | 'max_tokens' = 'max_completion_tokens';
       const currentMaxOutput = maxTokens;
 
-      const callModelWithRemedy = async (msgs: Array<Record<string, unknown>>, toolChoice: 'auto' | 'none' = 'auto') => {
+      const stripImagesFromMessages = (msgs: Array<Record<string, unknown>>): number => {
+        let stripped = 0;
+        for (const m of msgs) {
+          if (Array.isArray(m.content)) {
+            let changed = false;
+            const next = (m.content as Array<Record<string, unknown>>).map((part) => {
+              if (part && part.type === 'image_url') {
+                changed = true;
+                stripped++;
+                return { type: 'text', text: '[rendered image omitted: model does not support image_url]' };
+              }
+              return part;
+            });
+            if (changed) m.content = next;
+          }
+        }
+        return stripped;
+      };
+
+      const callModelWithRemedy = async (
+        msgs: Array<Record<string, unknown>>,
+        toolChoice: 'auto' | 'none' = 'auto',
+        overrideMaxOutput?: number
+      ) => {
+        const outBudget = overrideMaxOutput ?? currentMaxOutput;
         for (let remedyStep = 0; remedyStep < 6; remedyStep++) {
           const attemptsForCall = fallbackQueue.length > 0 ? 3 : 6;
           const payload: Record<string, unknown> = {
             model: activeModelName,
             messages: msgs,
-            [outputParam]: currentMaxOutput,
+            [outputParam]: outBudget,
             temperature: 0.2,
           };
           if (toolChoice === 'auto') {
@@ -2190,6 +2394,16 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
             });
             continue;
           }
+          if (/image_url|image|vision|multimodal/i.test(cloneText) && stripImagesFromMessages(msgs) > 0) {
+            trace.push({
+              step: trace.length + 1,
+              direction: 'harness->orchestrator',
+              type: 'log',
+              summary: 'remedy: stripped unsupported image_url parts after 400',
+              payload: { status: 400 },
+            });
+            continue;
+          }
           if (CONTEXT_FULL_RE.test(cloneText) && compactOldToolResults(msgs, true) > 0) {
             trace.push({
               step: trace.length + 1,
@@ -2207,7 +2421,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
             model: activeModelName,
             messages: msgs,
             ...(toolChoice === 'auto' ? { tools: TOOL_DEFINITIONS } : {}),
-            [outputParam]: currentMaxOutput,
+            [outputParam]: outBudget,
             temperature: 0.2,
           },
           4
@@ -2276,7 +2490,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
             }
           }
 
-          if (i === toolCalls.length - 1 && remainingAfterTurn <= 3 && remainingAfterTurn > 0) {
+          if (i === toolCalls.length - 1 && remainingAfterTurn <= 4 && remainingAfterTurn > 0) {
             toolOutput += `\n\n[Turn budget notice: ${remainingAfterTurn} turn(s) remaining. Ensure all required deliverables are written to disk immediately.]`;
           }
 
@@ -2307,6 +2521,22 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
             `Stagnation guard: ${MAX_STAGNATION_TURNS} turns elapsed without creating or modifying a deliverable. Materialize a valid baseline deliverable now.`
           );
         }
+        if (remainingAfterTurn <= 4 && remainingAfterTurn > 0 && !hasDeliverableOnDisk()) {
+          guardHints.push(
+            `URGENT TURN BUDGET WARNING (${remainingAfterTurn} turn(s) remaining): Stop reading new files and IMMEDIATELY write every required deliverable file to disk right now via write_file or python3 in bash.`
+          );
+        }
+        const cumulativeAfterTools = totalInputTokens + totalOutputTokens;
+        if (
+          cumulativeAfterTools >= Math.floor(MAX_CUMULATIVE_TOKENS * 0.9) &&
+          !tokenBudgetWarned &&
+          !hasDeliverableOnDisk()
+        ) {
+          tokenBudgetWarned = true;
+          guardHints.push(
+            `URGENT TOKEN BUDGET WARNING (${cumulativeAfterTools.toLocaleString()} / ${MAX_CUMULATIVE_TOKENS.toLocaleString()} cumulative tokens used): Stop reading new files and IMMEDIATELY write every required deliverable file to disk right now.`
+          );
+        }
         if (pendingImages.length > 0) {
           const imgParts: Array<Record<string, unknown>> = [
             {
@@ -2324,10 +2554,30 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       };
 
       for (let turn = 0; turn < maxTurns; turn++) {
+        const cumulativeTokensBeforeTurn = totalInputTokens + totalOutputTokens;
+        if (cumulativeTokensBeforeTurn >= MAX_CUMULATIVE_TOKENS) {
+          trace.push({
+            step: trace.length + 1,
+            direction: 'orchestrator->harness',
+            type: 'warn',
+            summary: `Reached cumulative token budget (${cumulativeTokensBeforeTurn.toLocaleString()} / ${MAX_CUMULATIVE_TOKENS.toLocaleString()}) after Turn ${turnsUsed}; finalizing deliverables and summary.`,
+            payload: {
+              tokensUsed: cumulativeTokensBeforeTurn,
+              maxTokensBudget: MAX_CUMULATIVE_TOKENS,
+              turnsUsed,
+            },
+          });
+          break;
+        }
         turnsUsed = turn + 1;
         job.turnsUsed = turnsUsed;
-        if (JSON.stringify(messages).length > COMPACT_CHAR_THRESHOLD) {
-          const cuts = compactOldToolResults(messages, false);
+        let serializedLen = JSON.stringify(messages).length;
+        if (serializedLen > COMPACT_CHAR_THRESHOLD) {
+          let cuts = compactOldToolResults(messages, false);
+          serializedLen = JSON.stringify(messages).length;
+          if (serializedLen > 480_000) {
+            cuts += compactOldToolResults(messages, false, 6);
+          }
           if (cuts > 0) {
             trace.push({
               step: trace.length + 1,
@@ -2390,6 +2640,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         const outTok = Number(usage.completion_tokens || 0);
         totalInputTokens += inTok;
         totalOutputTokens += outTok;
+        job.tokensUsed = totalInputTokens + totalOutputTokens;
 
         trace.push({
           step: trace.length + 1,
@@ -2409,33 +2660,49 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         if (!msg) break;
 
         const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-        const sanitizedMsg: Record<string, unknown> = {
-          role: 'assistant',
-          content: msg.content ?? '',
-        };
-        if (toolCalls.length > 0) {
-          sanitizedMsg.tool_calls = toolCalls.map((tc, i) => ({
-            id: tc.id || `call_${turn}_${i}`,
-            type: 'function',
-            function: {
-              name: tc.function?.name || '',
-              arguments:
-                typeof tc.function?.arguments === 'string'
-                  ? tc.function.arguments
-                  : JSON.stringify(tc.function?.arguments || {}),
-            },
-          }));
+        const rawTextContent = typeof msg.content === 'string' ? msg.content : '';
+        const hasVisibleOrTool = toolCalls.length > 0 || rawTextContent.trim().length > 0;
+        if (hasVisibleOrTool) {
+          const sanitizedMsg: Record<string, unknown> = {
+            role: 'assistant',
+            content: rawTextContent,
+          };
+          if (toolCalls.length > 0) {
+            sanitizedMsg.tool_calls = toolCalls.map((tc, i) => ({
+              id: tc.id || `call_${turn}_${i}`,
+              type: 'function',
+              function: {
+                name: tc.function?.name || '',
+                arguments:
+                  typeof tc.function?.arguments === 'string'
+                    ? tc.function.arguments
+                    : JSON.stringify(tc.function?.arguments || {}),
+              },
+            }));
+          }
+          messages.push(sanitizedMsg);
         }
-        messages.push(sanitizedMsg);
 
         if (toolCalls.length === 0) {
-          const candidateText = stripThinkBlocks(msg.content || '');
-          if (!candidateText && emptyNudges < 1 && turn < maxTurns - 1) {
+          const candidateText = stripThinkBlocks(rawTextContent);
+          if (!candidateText && emptyNudges < 2 && turn < maxTurns - 1) {
             emptyNudges++;
             messages.push({
               role: 'user',
               content:
-                'Your previous response was empty (likely truncated during reasoning). Issue a concrete tool call (bash, write_file, or edit_file) to write the required deliverable(s), or return your concise final summary.',
+                choice?.finish_reason === 'length'
+                  ? 'Your previous response hit the output token limit before emitting a tool call or final answer. Keep reasoning brief and immediately issue a concise tool call (bash/write_file) or output your final Markdown summary.'
+                  : 'Your previous response was empty (likely truncated during reasoning). Issue a concrete tool call (bash, write_file, or edit_file) to write the required deliverable(s), or return your concise final summary.',
+            });
+            continue;
+          }
+          if (candidateText && choice?.finish_reason === 'length' && turn < maxTurns - 1) {
+            finalHead += candidateText + '\n';
+            emptyNudges = 0;
+            messages.push({
+              role: 'user',
+              content:
+                'Your reply was cut off at the output limit. Continue briefly from where it stopped (write long outputs to disk with write_file rather than in chat).',
             });
             continue;
           }
@@ -2467,10 +2734,14 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
               continue;
             }
           }
-          finalMessage = candidateText;
+          finalMessage =
+            (finalHead + candidateText).trim() ||
+            stripThinkBlocks(msg.reasoning_content || '');
           break;
         }
 
+        emptyNudges = 0;
+        finalHead = '';
         await runToolCalls(turn, toolCalls, maxTurns - (turn + 1), choice?.finish_reason);
       }
 
@@ -2489,6 +2760,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
                 finish_reason?: string | null;
                 message?: {
                   content?: string | null;
+                  reasoning_content?: string | null;
                   tool_calls?: Array<{
                     id?: string;
                     type?: string;
@@ -2508,13 +2780,13 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
                 direction: 'harness->orchestrator',
                 type: 'usage',
                 summary: `Deliverable flush usage (${fIn} in / ${fOut} out)`,
-                payload: { type: 'usage', model: modelName, input_tokens: fIn, output_tokens: fOut },
+                payload: { type: 'usage', model: activeModelName, input_tokens: fIn, output_tokens: fOut },
               });
             }
             const flushChoice = flushData.choices?.[0];
             const flushMsg = flushChoice?.message;
             const flushCalls = Array.isArray(flushMsg?.tool_calls) ? flushMsg.tool_calls : [];
-            if (flushMsg) {
+            if (flushMsg && (flushCalls.length > 0 || (flushMsg.content && flushMsg.content.trim()))) {
               messages.push({
                 role: 'assistant',
                 content: flushMsg.content ?? '',
@@ -2536,8 +2808,10 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
               });
               if (flushCalls.length > 0) {
                 await runToolCalls(maxTurns, flushCalls, 0, flushChoice?.finish_reason);
-              } else if (!finalMessage && flushMsg.content) {
-                finalMessage = stripThinkBlocks(flushMsg.content);
+              } else if (!finalMessage) {
+                finalMessage =
+                  stripThinkBlocks(flushMsg.content || '') ||
+                  stripThinkBlocks(flushMsg.reasoning_content || '');
               }
             }
           }
@@ -2571,6 +2845,46 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
 
       const deliverablePaths = producedFiles.filter((f) => Boolean(f.isDeliverable)).map((f) => f.path);
 
+      // First ask the agent itself (on the full conversation with tool_choice="none") for its real final output
+      if (!finalMessage) {
+        try {
+          if (JSON.stringify(messages).length > Math.floor(COMPACT_CHAR_THRESHOLD * 0.65)) {
+            compactOldToolResults(messages, false);
+          }
+          messages.push({
+            role: 'user',
+            content:
+              `Stop calling tools now. Write your complete final engineering answer (final_message.md) in plain Markdown directly from what you inspected and computed in this session. State clearly: (1) your engineering conclusion/reply, (2) exact deliverable path(s) written on disk (${deliverablePaths.length > 0 ? deliverablePaths.join(', ') : 'none'}), and (3) any missing environment/MCP services or open items.`,
+          });
+          const agentWrapResp = await callModelWithRemedy(messages, 'none', Math.min(currentMaxOutput, 4096));
+          if (agentWrapResp.ok) {
+            const agentWrapData = await parseUpstreamJson<{
+              choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
+              usage?: { prompt_tokens?: number; completion_tokens?: number };
+            }>(agentWrapResp, 'NVIDIA NIM agent final summary');
+            const awIn = Number(agentWrapData.usage?.prompt_tokens || 0);
+            const awOut = Number(agentWrapData.usage?.completion_tokens || 0);
+            totalInputTokens += awIn;
+            totalOutputTokens += awOut;
+            if (awIn || awOut) {
+              trace.push({
+                step: trace.length + 1,
+                direction: 'harness->orchestrator',
+                type: 'usage',
+                summary: `Agent final summary usage (${awIn} in / ${awOut} out)`,
+                payload: { type: 'usage', model: activeModelName, input_tokens: awIn, output_tokens: awOut },
+              });
+            }
+            const awMsg = agentWrapData.choices?.[0]?.message;
+            finalMessage =
+              stripThinkBlocks(awMsg?.content || '') ||
+              stripThinkBlocks(awMsg?.reasoning_content || '');
+          }
+        } catch {
+          // fall back to trace-based wrap-up below
+        }
+      }
+
       if (!finalMessage) {
         try {
           const recentSteps = trace
@@ -2602,7 +2916,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
                   }),
                 },
               ],
-              max_tokens: 1024,
+              max_tokens: 2048,
               temperature: 0.2,
             },
             3,
@@ -2827,6 +3141,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       return null;
     }
     const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 8192, 512), 16384);
+    const maxTurns = Math.min(Math.max(Math.round(Number(body.maxTurns) || DEFAULT_MAX_TURNS), 1), 120);
     const fallbackOnOverload = body.fallbackOnOverload !== false;
 
     return {
@@ -2838,6 +3153,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       systemPrompt,
       customInstruction,
       maxTokens,
+      maxTurns,
       fallbackOnOverload,
       standalone,
     };
@@ -2854,7 +3170,8 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       status: 'running',
       httpStatus: 202,
       turnsUsed: 0,
-      maxTurns: 24,
+      maxTurns: params.maxTurns,
+      tokensUsed: 0,
       trace: [],
       createdAt: Date.now(),
     };
@@ -2867,6 +3184,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       jobId: job.id,
       status: job.status,
       maxTurns: job.maxTurns,
+      maxTokenBudget: MAX_CUMULATIVE_TOKENS,
     });
   });
 
@@ -2885,6 +3203,8 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       status: job.status,
       turnsUsed: job.turnsUsed,
       maxTurns: job.maxTurns,
+      tokensUsed: job.tokensUsed || 0,
+      maxTokenBudget: MAX_CUMULATIVE_TOKENS,
       statusMessage: job.statusMessage,
       traceCount: job.trace.length,
       error: job.error,
@@ -2902,7 +3222,8 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       status: 'running',
       httpStatus: 200,
       turnsUsed: 0,
-      maxTurns: 24,
+      maxTurns: params.maxTurns,
+      tokensUsed: 0,
       trace: [],
       createdAt: Date.now(),
     };
@@ -3007,6 +3328,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       res.status(404).json({ error: 'Sandbox session not found or expired.' });
       return;
     }
+    session.createdAt = Date.now();
 
     const fnName = typeof body.name === 'string' ? body.name : '';
     const args =
@@ -3063,6 +3385,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
             finalMessage,
             instruction: session.instruction,
             apiKey: nimKey || undefined,
+            modelName: modelName.includes('/') ? modelName : undefined,
           });
         } catch (gradeErr) {
           grading = {

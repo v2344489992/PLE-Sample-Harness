@@ -462,6 +462,12 @@ class _MockWebSocket:
   def __aiter__(self):
     return self
 
+  async def recv(self):
+    item = await self._incoming.get()
+    if item is None:
+      raise RuntimeError("mock websocket closed")
+    return item
+
   async def __anext__(self):
     item = await self._incoming.get()
     if item is None:
@@ -855,6 +861,70 @@ async def _run_agent_cases(tb, serve_mod) -> None:
     assert "Truncated Tool-Call Guard" in all_text
     assert "Repeat-failure guard" in all_text
     assert (workdir / "output" / "ok.txt").read_text(encoding="utf-8") == "valid"
+
+  # Case 5: Full _session() flow with bash-created deliverable discovery, verify.py, deletion & Finalizer restore
+  with tempfile.TemporaryDirectory(prefix="ple-custom-openai-fin-") as tmp:
+    workdir = Path(tmp)
+    task_frame = json.dumps({
+        "type": "task",
+        "protocol": 1,
+        "session": "test-bash-fin",
+        "instruction": "Build output/design.json via bash script and delete it before exit to test Finalizer.",
+        "workdir": str(workdir),
+        "limits": {"agent_timeout_sec": 600, "exec_timeout_sec": 60},
+        "mcp_servers": [],
+    })
+    ws = _MockWebSocket(workdir, [task_frame])
+
+    f_turn = 0
+
+    async def fake_fin_create(**kwargs):
+      nonlocal f_turn
+      f_turn += 1
+      t = f_turn
+      usage = types.SimpleNamespace(prompt_tokens=90, completion_tokens=30, prompt_tokens_details=None)
+
+      async def gen():
+        if t == 1:
+          yield _make_chunk(tool_calls=[
+              _tc_delta(0, "f1", "bash", json.dumps({"command": "mkdir -p output && python3 -c 'import json; json.dump({\"ok\": True}, open(\"output/design.json\", \"w\"))'"})),
+              _tc_delta(1, "f2", "write_file", json.dumps({"path": ".ple_state/verify.py", "content": "import json; assert json.load(open('output/design.json'))['ok'] is True\n"})),
+          ])
+          yield _make_chunk(finish_reason="tool_calls", usage=usage)
+        elif t == 2:
+          # Pass independent verification gate (promotes best_feasible snapshot)
+          yield _make_chunk(content="Candidate output/design.json ready.")
+          yield _make_chunk(finish_reason="stop", usage=usage)
+        elif t == 3:
+          # Simulate accidental deletion before final return; _session finalizer should restore it
+          yield _make_chunk(tool_calls=[
+              _tc_delta(0, "f3", "bash", json.dumps({"command": "rm -f output/design.json"})),
+          ])
+          yield _make_chunk(finish_reason="tool_calls", usage=usage)
+        else:
+          yield _make_chunk(content="Finished.")
+          yield _make_chunk(finish_reason="stop", usage=usage)
+
+      return gen()
+
+    serve_mod.client.chat.completions.create = fake_fin_create
+    orig_max_gate = serve_mod.MAX_GATE_RETRIES
+    serve_mod.MAX_GATE_RETRIES = 1
+    try:
+      await tb._session(ws, serve_mod.solve)
+    finally:
+      serve_mod.MAX_GATE_RETRIES = orig_max_gate
+      ws.close_stream()
+
+    assert (workdir / ".ple_snapshots" / "best_feasible" / "output" / "design.json").is_file()
+    assert json.loads((workdir / "output" / "design.json").read_text(encoding="utf-8")) == {"ok": True}
+    done_frames = [f for f in ws.sent_frames if f.get("type") == "done"]
+    assert len(done_frames) == 1 and "restored from snapshot: output/design.json<-best_feasible" in done_frames[0]["final_message"]
+
+    # Also verify non-dict mcp_call arguments error cleanly
+    ag = serve_mod.Agent(tb.Session(_MockWebSocket(workdir, []), json.loads(task_frame)))
+    bad_mcp_res = await ag.run_tool("mcp_call", {"tool": "foo", "arguments": "[1, 2]"})
+    assert "must be a JSON object" in bad_mcp_res
 
 
 def main() -> None:

@@ -1545,7 +1545,10 @@ class Session:
         self.session: str = task.get("session", "")
         self.instruction: str = task.get("instruction", "")
         self.workdir: str = task.get("workdir", "/app")
-        self.timeout_sec: int | None = task.get("timeout_sec")
+        limits = task.get("limits")
+        self.limits: dict[str, Any] = limits if isinstance(limits, dict) else {}
+        raw_timeout = task.get("timeout_sec") or self.limits.get("agent_timeout_sec")
+        self.timeout_sec: int | None = int(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else None
         self.mcp_servers: list[dict[str, Any]] = task.get("mcp_servers") or []
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._cancelled = False
@@ -2026,6 +2029,17 @@ elif cmd == "restore":
             shutil.copyfile(src, dst)
             restored.append(c)
     print(json.dumps({"action": "restore", "label": label, "restored": restored}))
+else:
+    info = {}
+    for lbl in ("best_feasible", "best_valid"):
+        base = os.path.join(SNAP_ROOT, lbl)
+        found = []
+        if os.path.isdir(base):
+            for r, _, fs in os.walk(base):
+                for fn in sorted(fs):
+                    found.append(os.path.relpath(os.path.join(r, fn), base))
+        info[lbl] = found
+    print(json.dumps(info))
 '''
 
 RENDER_VIEW_HELPER_PY = '''#!/usr/bin/env python3
@@ -2104,11 +2118,11 @@ MCP_DIRECT = "\\n\\nThe task also offers its own tools (the functions named <ser
 MCP_CATALOG = "\\n\\nThe task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call to run it.\\n{catalog}"
 
 
-def tool(name: str, description: str, required: list[str], **properties: Any) -> dict[str, Any]:
+def tool(tool_name: str, description: str, required: list[str], /, **properties: Any) -> dict[str, Any]:
     return {
         "type": "function",
         "function": {
-            "name": name,
+            "name": tool_name,
             "description": description,
             "parameters": {"type": "object", "properties": properties, "required": required},
         },
@@ -2290,7 +2304,9 @@ class Agent:
             raw = raw[5:]
         elif raw.startswith("/"):
             return None
-        clean = posixpath.normpath(raw.lstrip("./"))
+        while raw.startswith("./"):
+            raw = raw[2:]
+        clean = posixpath.normpath(raw.lstrip("/"))
         if clean.startswith("..") or clean == ".":
             return None
         if any(clean == p.rstrip("/") or clean.startswith(p) for p in INTERNAL_PREFIXES):
@@ -2301,8 +2317,8 @@ class Agent:
         clean = self._normalize_rel_path(path)
         if not clean:
             return
-        if path not in self.written_paths:
-            self.written_paths.append(path)
+        if clean not in self.written_paths:
+            self.written_paths.append(clean)
         if clean not in self.manifest_deliverables:
             self.manifest_deliverables.append(clean)
 
@@ -2352,6 +2368,30 @@ class Agent:
             await self.session.write_file(self.path(".ple_state/ple_snap.py"), SNAPSHOT_HELPER_PY)
             await self.session.write_file(self.path(".ple_state/render_view.py"), RENDER_VIEW_HELPER_PY)
             await self._sync_manifest()
+            init_scan_py = (
+                "import json, os\\n"
+                "snap = {}\\n"
+                "for r, ds, fs in os.walk('.'):\\n"
+                "  ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'ple_tool_outputs']\\n"
+                "  for fn in sorted(fs):\\n"
+                "    if fn.startswith('.'): continue\\n"
+                "    p = os.path.relpath(os.path.join(r, fn), '.')\\n"
+                "    try:\\n"
+                "      st = os.lstat(p)\\n"
+                "      snap[p] = [st.st_size, round(st.st_mtime, 3)]\\n"
+                "    except OSError: pass\\n"
+                "json.dump(snap, open('.ple_state/initial_files.json', 'w', encoding='utf-8'))\\n"
+            )
+            await self.session.exec(f"python3 -c {shlex.quote(init_scan_py)}", 10)
+            for rel, tpl in (
+                (".ple_state/precedence.md", "# Document Precedence & Superseding Revisions\\n- TBD\\n"),
+                (".ple_state/facts_register.json", "{}\\n"),
+                (".ple_state/checklist.json", "[]\\n"),
+            ):
+                try:
+                    await self.session.read_file(self.path(rel))
+                except Exception:
+                    await self.session.write_file(self.path(rel), tpl)
         except Exception:
             pass
         self._refresh_pinned_message()
@@ -2386,9 +2426,56 @@ class Agent:
 
     async def finalize_deliverables(self) -> str:
         await self._sync_manifest()
+        check_py = (
+            "import json, os, shutil, zipfile\\n"
+            "manifest = '.ple_state/manifest.json'\\n"
+            "items = []\\n"
+            "if os.path.isfile(manifest):\\n"
+            "  try: items = json.load(open(manifest, encoding='utf-8')).get('deliverables', [])\\n"
+            "  except Exception: items = []\\n"
+            f"items = list(dict.fromkeys([d for d in items if isinstance(d, str)] + {json.dumps(self.written_paths)}))\\n"
+            "def ok(p):\\n"
+            "  if not os.path.isfile(p) or os.path.islink(p) or os.path.getsize(p) <= 0: return False\\n"
+            "  ext = os.path.splitext(p)[1].lower()\\n"
+            "  try:\\n"
+            "    if ext == '.json': json.load(open(p, encoding='utf-8'))\\n"
+            "    elif ext in ('.xlsx','.xlsm','.docx','.zip'):\\n"
+            "      with zipfile.ZipFile(p) as zf:\\n"
+            "        ns = set(zf.namelist())\\n"
+            "        if ext == '.docx' and 'word/document.xml' not in ns: return False\\n"
+            "        if ext in ('.xlsx','.xlsm') and not any(n.startswith('xl/worksheets/sheet') for n in ns): return False\\n"
+            "    elif ext == '.pdf':\\n"
+            "      if not open(p,'rb').read(16).startswith(b'%PDF-'): return False\\n"
+            "    return True\\n"
+            "  except Exception: return False\\n"
+            "restored, missing = [], []\\n"
+            "for rel in items:\\n"
+            "  c = rel.lstrip('/')\\n"
+            "  if c.startswith('app/'): c = c[4:]\\n"
+            "  if c.startswith('.ple_'): continue\\n"
+            "  if ok(c): continue\\n"
+            "  hit = False\\n"
+            "  for lbl in ('best_feasible', 'best_valid'):\\n"
+            "    s = os.path.join('.ple_snapshots', lbl, c)\\n"
+            "    if ok(s):\\n"
+            "      os.makedirs(os.path.dirname(c) or '.', exist_ok=True)\\n"
+            "      if os.path.islink(c): os.unlink(c)\\n"
+            "      shutil.copyfile(s, c)\\n"
+            "      restored.append(f'{c}<-{lbl}')\\n"
+            "      hit = True; break\\n"
+            "  if not hit: missing.append(c)\\n"
+            "print(json.dumps({'restored': restored, 'missing': missing}))\\n"
+        )
         try:
-            _, out, _ = await self.session.exec("python3 .ple_state/ple_snap.py status", 10)
-            return (out or "").strip()[:300]
+            _, out, _ = await self.session.exec(f"python3 -c {shlex.quote(check_py)}", 10)
+            lines = (out or "").strip().splitlines()
+            info = json.loads(lines[-1]) if lines else {}
+            parts = []
+            if info.get("restored"):
+                parts.append("restored from snapshot: " + ", ".join(info["restored"]))
+            if info.get("missing"):
+                parts.append("missing/invalid: " + ", ".join(info["missing"]))
+            return "; ".join(parts)
         except Exception:
             return ""
 
@@ -2483,14 +2570,23 @@ class Agent:
                         new_parts.append(part)
                 if changed:
                     m["content"] = new_parts
+        last_asst = max((n for n, m in enumerate(self.messages) if m.get("role") == "assistant"), default=0)
+        unread_ids = {id(m) for m in self.messages[last_asst:] if m.get("role") == "tool"}
         results = [(i, m) for i, m in enumerate(self.messages) if m.get("role") == "tool"]
-        target = results if force else results[:-KEEP_RECENT_RESULTS]
+        read_results = [(i, m) for i, m in results if id(m) not in unread_ids]
+        target = read_results if force else read_results[:-KEEP_RECENT_RESULTS]
         cuts = 0
         for _, m in target:
             c = m.get("content", "")
             if isinstance(c, str) and len(c) > 600:
                 m["content"] = c[:400] + "\\n[... removed to save context; run the tool again if needed ...]"
                 cuts += 1
+        if force and not cuts and not pruned_imgs:
+            for _, m in results:
+                c = m.get("content", "")
+                if isinstance(c, str) and len(c) > 600:
+                    m["content"] = clip(c, 600)
+                    cuts += 1
         if cuts or pruned_imgs:
             await self.session.log(f"context: cut {cuts} old tool results, pruned {pruned_imgs} images")
             self._refresh_pinned_message()
@@ -2581,12 +2677,44 @@ class Agent:
                         if cells:
                             out.append(" | ".join(cells))
                 return "\\n".join(out)
+        if ext == ".docx":
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                if "word/document.xml" not in zf.namelist():
+                    return f"DOCX {path}: missing word/document.xml"
+                root = ET.fromstring(zf.read("word/document.xml"))
+                paras = ["".join(t.text or "" for t in p_.iter() if t.tag.endswith("}t")).strip() for p_ in root.iter() if p_.tag.endswith("}p")]
+                paras = [x for x in paras if x]
+                return f"DOCX {path} ({len(paras)} paragraphs):\\n" + "\\n".join(paras[: max_rows * 4])
+        if ext == ".dxf":
+            lines = [ln.strip() for ln in data.decode("utf-8", "replace").splitlines()]
+            ins, texts, i = "unknown", [], 0
+            while i + 1 < len(lines):
+                if lines[i] == "9" and lines[i + 1] == "$INSUNITS" and i + 3 < len(lines):
+                    ins = lines[i + 3]
+                elif lines[i] in ("1", "304") and lines[i + 1] and len(texts) < 60:
+                    texts.append(lines[i + 1])
+                i += 2
+            return f"DXF {path}: $INSUNITS={ins}\\nSample callouts:\\n" + "\\n".join(f"- {t}" for t in texts)
+        if ext == ".ifc":
+            cnt: dict[str, int] = {}
+            for ln in data.decode("utf-8", "replace").splitlines():
+                m = re.match(r"#\\d+\\s*=\\s*(IFC[A-Z0-9_]+)\\(", ln.strip())
+                if m:
+                    cnt[m.group(1)] = cnt.get(m.group(1), 0) + 1
+            return f"IFC {path}: top entities={sorted(cnt.items(), key=lambda kv: kv[1], reverse=True)[:25]}"
+        if ext == ".json":
+            try:
+                return json.dumps(json.loads(data.decode("utf-8", "replace")), indent=2)[:8000]
+            except ValueError as exc:
+                return f"JSON {path} parse error: {exc}"
         if ext == ".zip":
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
                 return "\\n".join(f"- {i.filename} ({i.file_size}B)" for i in zf.infolist()[:120])
         if ext in {".csv", ".tsv"}:
             rows = list(csv.reader(io.StringIO(data.decode("utf-8", "replace")), delimiter="\\t" if ext == ".tsv" else ","))
             return "\\n".join(" | ".join(r[:20]) for r in rows[: max_rows + 1])
+        if b"\\0" in data[:8192]:
+            return f"{path}: binary file ({len(data)} bytes); inspect via bash."
         return data.decode("utf-8", "replace")
 
     async def _verify_deliverables_gate(self) -> str:
@@ -2614,12 +2742,37 @@ class Agent:
             "        if ext == '.json': json.load(open(p, encoding='utf-8'))\\n"
             "        elif ext in ('.xlsx', '.xlsm'):\\n"
             "          with zipfile.ZipFile(p) as zf:\\n"
-            "            for sn in [n for n in zf.namelist() if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]:\\n"
+            "            snames = [n for n in zf.namelist() if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]\\n"
+            "            if not snames: format_errors.append(f'{p}:xlsx_no_sheets')\\n"
+            "            for sn in snames:\\n"
             "              for el in ET.fromstring(zf.read(sn)).iter():\\n"
             "                if el.tag.endswith('}v') and el.text and el.text.strip() in ERR_TOKENS: format_errors.append(f'{p}:{el.text.strip()}')\\n"
+            "        elif ext == '.docx':\\n"
+            "          with zipfile.ZipFile(p) as zf:\\n"
+            "            if 'word/document.xml' not in zf.namelist(): format_errors.append(f'{p}:bad_docx')\\n"
+            "            else: ET.fromstring(zf.read('word/document.xml'))\\n"
+            "        elif ext == '.zip':\\n"
+            "          with zipfile.ZipFile(p) as zf:\\n"
+            "            if zf.testzip() is not None: format_errors.append(f'{p}:bad_zip')\\n"
             "        elif ext == '.pdf' and not open(p,'rb').read(16).startswith(b'%PDF-'): format_errors.append(f'{p}:bad_pdf')\\n"
+            "        elif ext == '.ifc' and 'ISO-10303-21' not in open(p,encoding='utf-8',errors='replace').read(4096): format_errors.append(f'{p}:bad_ifc')\\n"
+            "        elif ext == '.dxf':\\n"
+            "          dtxt = open(p,encoding='utf-8',errors='replace').read(200000)\\n"
+            "          if 'SECTION' not in dtxt and 'EOF' not in dtxt: format_errors.append(f'{p}:bad_dxf')\\n"
             "      except Exception as e: format_errors.append(f'{p}:{e}')\\n"
             "missing = [t for t in tracked if not os.path.isfile(t) or os.path.islink(t) or os.path.getsize(t) == 0]\\n"
+            "discovered = []\\n"
+            "if os.path.isfile('.ple_state/initial_files.json'):\\n"
+            "  try: bsnap = json.load(open('.ple_state/initial_files.json', encoding='utf-8'))\\n"
+            "  except Exception: bsnap = {}\\n"
+            "  for r, ds, fs in os.walk('.'):\\n"
+            "    ds[:] = [d for d in sorted(ds) if not d.startswith('.') and d != 'ple_tool_outputs']\\n"
+            "    for fn in sorted(fs):\\n"
+            "      if fn.startswith('.'): continue\\n"
+            "      p = os.path.relpath(os.path.join(r, fn), '.')\\n"
+            "      if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) <= 0: continue\\n"
+            "      st = os.lstat(p); prev = bsnap.get(p)\\n"
+            "      if prev is None or prev[0] != st.st_size or abs(prev[1] - round(st.st_mtime, 3)) > 0.05: discovered.append(p)\\n"
             "vp = 'not_present'\\n"
             "if os.path.isfile('.ple_state/verify.py'):\\n"
             "  vm = os.path.getmtime('.ple_state/verify.py')\\n"
@@ -2627,8 +2780,9 @@ class Agent:
             "  vp = 'pass' if res.returncode == 0 else f'fail({res.returncode})'\\n"
             "  if vm < max_m and res.returncode != 0: vp += ':stale'\\n"
             "ok = not missing and not symlinks and not format_errors and vp in ('not_present', 'pass')\\n"
-            "print('FILES:\\n' + ('\\n'.join(rows[:60]) or '(none)'))\\n"
-            "print('TRACKED_ISSUES:', json.dumps(missing)); print('SYMLINKS:', json.dumps(symlinks))\\n"
+            "print('FILES:\\\\n' + ('\\\\n'.join(rows[:60]) or '(none)'))\\n"
+            "print('TRACKED_ISSUES:', json.dumps(missing)); print('DISCOVERED_FILES:', json.dumps(discovered))\\n"
+            "print('SYMLINKS:', json.dumps(symlinks))\\n"
             "print('FORMAT_ERRORS:', json.dumps(format_errors)); print('VERIFY_PY:', vp); print('GATE_PASS:', json.dumps(ok))\\n"
         )
         code, out, _ = await self.session.exec(f"python3 -c {shlex.quote(py_check)}", 45)
@@ -2636,6 +2790,12 @@ class Agent:
         for line in (out or "").splitlines():
             if line.startswith("GATE_PASS:"):
                 passed = line.split(":", 1)[1].strip() == "true"
+            elif line.startswith("DISCOVERED_FILES:"):
+                try:
+                    for dp in json.loads(line.split(":", 1)[1].strip()):
+                        self._track_deliverable_path(dp)
+                except ValueError:
+                    pass
         self._last_gate_passed = passed
         if passed:
             await self.save_snapshot("best_feasible" if "VERIFY_PY: pass" in (out or "") else "best_valid")
@@ -2685,7 +2845,16 @@ class Agent:
                 matches = [{"server": sn, "name": t.get("name"), "schema": t.get("inputSchema")} for sn, t in self.catalog if q in json.dumps(t).lower()]
                 raw_out = json.dumps(matches[:15], indent=2)
             elif name == "mcp_call":
-                raw_out = json.dumps(await self.session.mcp_call(str(args["server"]), str(args["name"]), dict(args.get("arguments") or {})), indent=2)
+                raw_mcp_args = args.get("arguments")
+                if raw_mcp_args is None:
+                    call_args: dict[str, Any] = {}
+                elif isinstance(raw_mcp_args, str):
+                    call_args = json.loads(raw_mcp_args or "{}")
+                else:
+                    call_args = raw_mcp_args
+                if not isinstance(call_args, dict):
+                    return "error: mcp_call arguments must be a JSON object"
+                raw_out = json.dumps(await self.session.mcp_call(str(args["server"]), str(args["name"]), call_args), indent=2)
             else:
                 return f"unknown tool: {name}"
             for img_match in re.finditer(r"\\[IMAGE_ARTIFACT:([^\\]]+)\\]", raw_out or ""):
@@ -2801,8 +2970,13 @@ class Agent:
                     if ftcs:
                         self.messages.append({"role": "assistant", "content": getattr(fmsg, "content", "") or "", "tool_calls": [{"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}} for tc in ftcs]})
                         for tc in ftcs:
-                            fargs = json.loads(tc.function.arguments or "{}")
-                            fout = await self.run_tool(tc.function.name, fargs)
+                            try:
+                                fargs = json.loads(tc.function.arguments or "{}")
+                                if not isinstance(fargs, dict):
+                                    raise ValueError("arguments must be a JSON object")
+                                fout = await self.run_tool(tc.function.name, fargs)
+                            except Exception as fexc:
+                                fout = f"error: invalid JSON arguments ({fexc})"
                             self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": fout})
                         await self.finalize_deliverables()
                 except Exception:

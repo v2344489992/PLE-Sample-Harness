@@ -314,12 +314,14 @@ export function ArtifactTestView({
       let typed: NimTestResult | null = null;
       let consecutivePollErrors = 0;
 
-      for (let poll = 0; poll < 600; poll++) {
+      for (let poll = 0; poll < 1800; poll++) {
         await new Promise((r) => setTimeout(r, 2000));
         let statusData: {
           status?: 'running' | 'done' | 'error';
           turnsUsed?: number;
           maxTurns?: number;
+          tokensUsed?: number;
+          maxTokenBudget?: number;
           statusMessage?: string;
           traceCount?: number;
           error?: string;
@@ -341,10 +343,13 @@ export function ArtifactTestView({
         }
 
         if (statusData.status === 'running') {
+          const tokNote = statusData.tokensUsed
+            ? ` · ${(statusData.tokensUsed / 1000).toFixed(0)}k tokens`
+            : '';
           setNimProgress(
             statusData.statusMessage
-              ? `Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 24} · ${statusData.statusMessage}`
-              : `Running Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 24} · ${statusData.traceCount || 0} trace events`
+              ? `Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 80}${tokNote} · ${statusData.statusMessage}`
+              : `Running Turn ${statusData.turnsUsed || 0}/${statusData.maxTurns || 80}${tokNote} · ${statusData.traceCount || 0} trace events`
           );
           continue;
         }
@@ -466,24 +471,55 @@ export function ArtifactTestView({
         config.systemPrompt.trim() ||
         'You are an expert engineering agent working inside a Linux workdir with custom-openai tools (bash, read_file, write_file, edit_file). Write exact deliverable files and finish cleanly.';
 
-      const seededList = Array.isArray(sessionData.seedFiles)
-        ? (sessionData.seedFiles as string[]).slice(0, 40).join(', ')
+      const seedFilesArr = Array.isArray(sessionData.seedFiles) ? (sessionData.seedFiles as string[]) : [];
+      const seededList = seedFilesArr.slice(0, 35).join(', ');
+      const hasFilesDir = seedFilesArr.some((f) => f.startsWith('files/'));
+      const hasMcpHints =
+        /openproject|mcp_servers/i.test(effectiveInstruction) ||
+        seedFilesArr.some((f) => f.startsWith('tools/.apps_data/'));
+
+      const filesDirHint = hasFilesDir
+        ? '\nWorkspace Mapping Note: Task input folders (e.g. Correspondence/, Contracts/, Commissioning/, Equipment/, Standards/) are located under `files/` in this workdir. Save `/filesystem/...` deliverables to relative `filesystem/...`.'
         : '';
+      const offlineMcpHint = hasMcpHints
+        ? '\nOffline Sandbox Note: Live Docker MCP services (such as OpenProject/Word at 127.0.0.1:8000/mcp/) are NOT running in this dataset-only sandbox. Do NOT waste turns trying to start Docker or curl localhost:8000. Generate file deliverables directly via Python stdlib (zipfile/xml for .docx/.xlsx) and write any MCP payload to `output/mcp_actions.json`.'
+        : '';
+
+      const maxTurns = 80;
+      const MAX_CUMULATIVE_TOKENS = 3_000_000;
+      const llamaMaxTokens = Math.min(Math.max(config.maxTokens, 8192), 16384);
 
       const messages: Array<Record<string, unknown>> = [
         { role: 'system', content: sysPrompt },
         {
           role: 'user',
-          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files: ${seededList || 'none'}\nSandbox Environment: custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all) and Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and write archives via zipfile).\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools (bash for python3/shell checks, write_file and edit_file for text/JSON/CSV/Markdown or python3 via bash for binary .xlsx/.pdf/.zip), verify calculations in code, write EVERY requested deliverable file to disk, and finish with a concise summary naming each deliverable path.`,
+          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files (${seedFilesArr.length}): ${seededList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state) and Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and use inspect_artifact for PDFs).\nTurn & Token Budget: ${maxTurns} turns max (up to 3M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools, verify calculations in code, write EVERY requested deliverable file to disk, and finish with a concise summary naming each deliverable path.`,
         },
       ];
 
-      const maxTurns = 24;
-      const llamaMaxTokens = Math.min(Math.max(config.maxTokens, 8192), 16384);
       let turnsUsed = 0;
       let hasDeliverable = false;
       let emptyNudges = 0;
       let noDeliverableNudgeUsed = false;
+      let tokenBudgetWarned = false;
+      let finalHead = '';
+
+      const compactLlamaMessages = (force: boolean, keepRecent: number = 8): number => {
+        const toolIndices: number[] = [];
+        for (let i = 2; i < messages.length; i++) {
+          if (messages[i]?.role === 'tool') toolIndices.push(i);
+        }
+        const targets = force ? toolIndices : toolIndices.slice(0, Math.max(0, toolIndices.length - keepRecent));
+        let cuts = 0;
+        for (const idx of targets) {
+          const c = String(messages[idx]?.content ?? '');
+          if (c.length > 600) {
+            messages[idx].content = c.slice(0, 400) + '\n[... removed to save context ...]';
+            cuts++;
+          }
+        }
+        return cuts;
+      };
 
       const executeLlamaToolCalls = async (
         turnIdx: number,
@@ -531,7 +567,7 @@ export function ArtifactTestView({
           let toolOutput = toolResp.ok
             ? String(toolJson.output || '')
             : `Tool error: ${toolJson.error || toolResp.status}`;
-          if (i === toolCalls.length - 1 && remainingAfterTurn <= 3 && remainingAfterTurn > 0) {
+          if (i === toolCalls.length - 1 && remainingAfterTurn <= 4 && remainingAfterTurn > 0) {
             toolOutput += `\n\n[Turn budget notice: ${remainingAfterTurn} turn(s) remaining. Ensure all required deliverables are written to disk immediately.]`;
           }
 
@@ -549,11 +585,44 @@ export function ArtifactTestView({
             content: toolOutput,
           });
         }
+
+        if (remainingAfterTurn <= 4 && remainingAfterTurn > 0 && !hasDeliverable) {
+          messages.push({
+            role: 'user',
+            content: `URGENT TURN BUDGET WARNING (${remainingAfterTurn} turn(s) remaining): Stop reading new files and IMMEDIATELY write every required deliverable file to disk right now via write_file or python3 in bash.`,
+          });
+        }
+        const cumulativeAfterTools = totalIn + totalOut;
+        if (cumulativeAfterTools >= Math.floor(MAX_CUMULATIVE_TOKENS * 0.9) && !tokenBudgetWarned && !hasDeliverable) {
+          tokenBudgetWarned = true;
+          messages.push({
+            role: 'user',
+            content: `URGENT TOKEN BUDGET WARNING (${cumulativeAfterTools.toLocaleString()} / ${MAX_CUMULATIVE_TOKENS.toLocaleString()} cumulative tokens used): Stop reading new files and IMMEDIATELY write every required deliverable file to disk right now.`,
+          });
+        }
       };
 
       for (let turn = 0; turn < maxTurns; turn++) {
+        if (totalIn + totalOut >= MAX_CUMULATIVE_TOKENS) {
+          trace.push({
+            step: trace.length + 1,
+            direction: 'orchestrator->harness',
+            type: 'warn',
+            summary: `Reached cumulative token budget (${(totalIn + totalOut).toLocaleString()} / ${MAX_CUMULATIVE_TOKENS.toLocaleString()}) after Turn ${turnsUsed}; finalizing deliverables and summary.`,
+            payload: { tokensUsed: totalIn + totalOut, maxTokensBudget: MAX_CUMULATIVE_TOKENS, turnsUsed },
+          });
+          break;
+        }
         turnsUsed = turn + 1;
-        const llmResp = await fetch(`${cleanEndpoint}/chat/completions`, {
+        let msgChars = JSON.stringify(messages).length;
+        if (msgChars > 260_000) {
+          compactLlamaMessages(false);
+          msgChars = JSON.stringify(messages).length;
+          if (msgChars > 360_000) {
+            compactLlamaMessages(false, 4);
+          }
+        }
+        let llmResp = await fetch(`${cleanEndpoint}/chat/completions`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -568,6 +637,23 @@ export function ArtifactTestView({
           }),
         });
 
+        if (llmResp.status === 400 && compactLlamaMessages(true) > 0) {
+          llmResp = await fetch(`${cleanEndpoint}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: 'Bearer dummy-local-key',
+            },
+            body: JSON.stringify({
+              model: llamaModel,
+              messages,
+              tools: sessionData.toolDefinitions,
+              max_tokens: llamaMaxTokens,
+              temperature: 0.2,
+            }),
+          });
+        }
+
         if (!llmResp.ok) {
           const errText = await llmResp.text();
           throw new Error(`llama-server returned HTTP ${llmResp.status}: ${errText.slice(0, 400)}`);
@@ -575,9 +661,11 @@ export function ArtifactTestView({
 
         const data = await safeReadJson<{
           choices?: Array<{
+            finish_reason?: string | null;
             message?: {
               role?: string;
               content?: string | null;
+              reasoning_content?: string | null;
               tool_calls?: Array<{
                 id?: string;
                 type?: string;
@@ -601,36 +689,51 @@ export function ArtifactTestView({
           payload: { model: llamaModel, input_tokens: inTok, output_tokens: outTok },
         });
 
-        const msg = data.choices?.[0]?.message;
+        const choice = data.choices?.[0];
+        const msg = choice?.message;
         if (!msg) break;
 
         const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-        const sanitizedMsg: Record<string, unknown> = {
-          role: 'assistant',
-          content: msg.content ?? '',
-        };
-        if (toolCalls.length > 0) {
-          sanitizedMsg.tool_calls = toolCalls.map((tc, i) => ({
-            id: tc.id || `call_${turn}_${i}`,
-            type: 'function',
-            function: {
-              name: tc.function?.name || '',
-              arguments: typeof tc.function?.arguments === 'string'
-                ? tc.function.arguments
-                : JSON.stringify(tc.function?.arguments || {}),
-            },
-          }));
+        const rawContent = typeof msg.content === 'string' ? msg.content : '';
+        if (toolCalls.length > 0 || rawContent.trim().length > 0) {
+          const sanitizedMsg: Record<string, unknown> = {
+            role: 'assistant',
+            content: rawContent,
+          };
+          if (toolCalls.length > 0) {
+            sanitizedMsg.tool_calls = toolCalls.map((tc, i) => ({
+              id: tc.id || `call_${turn}_${i}`,
+              type: 'function',
+              function: {
+                name: tc.function?.name || '',
+                arguments: typeof tc.function?.arguments === 'string'
+                  ? tc.function.arguments
+                  : JSON.stringify(tc.function?.arguments || {}),
+              },
+            }));
+          }
+          messages.push(sanitizedMsg);
         }
-        messages.push(sanitizedMsg);
 
         if (toolCalls.length === 0) {
-          const candidateText = stripThinkText(msg.content || '');
-          if (!candidateText && emptyNudges < 1 && turn < maxTurns - 1) {
+          const candidateText = stripThinkText(rawContent);
+          if (!candidateText && emptyNudges < 2 && turn < maxTurns - 1) {
             emptyNudges++;
             messages.push({
               role: 'user',
               content:
-                'Your previous response was empty (likely truncated). Issue a concrete tool call (bash, write_file, or edit_file) to write the required deliverable(s), or return your concise final summary.',
+                choice?.finish_reason === 'length'
+                  ? 'Your previous response hit the output token limit before emitting a tool call or final answer. Keep reasoning minimal and issue a concise tool call (bash/write_file) or your final Markdown summary.'
+                  : 'Your previous response was empty (likely truncated). Issue a concrete tool call (bash, write_file, or edit_file) to write the required deliverable(s), or return your concise final summary.',
+            });
+            continue;
+          }
+          if (candidateText && choice?.finish_reason === 'length' && turn < maxTurns - 1) {
+            finalHead += candidateText + '\n';
+            emptyNudges = 0;
+            messages.push({
+              role: 'user',
+              content: 'Your reply was cut off at the output limit. Continue briefly from where it stopped.',
             });
             continue;
           }
@@ -643,10 +746,12 @@ export function ArtifactTestView({
             });
             continue;
           }
-          finalMessage = candidateText;
+          finalMessage = (finalHead + candidateText).trim() || stripThinkText(msg.reasoning_content || '');
           break;
         }
 
+        emptyNudges = 0;
+        finalHead = '';
         await executeLlamaToolCalls(turn, toolCalls, maxTurns - (turn + 1));
       }
 
@@ -676,6 +781,7 @@ export function ArtifactTestView({
               choices?: Array<{
                 message?: {
                   content?: string | null;
+                  reasoning_content?: string | null;
                   tool_calls?: Array<{
                     id?: string;
                     type?: string;
@@ -689,7 +795,7 @@ export function ArtifactTestView({
             totalOut += Number(flushData.usage?.completion_tokens || 0);
             const flushMsg = flushData.choices?.[0]?.message;
             const flushCalls = Array.isArray(flushMsg?.tool_calls) ? flushMsg.tool_calls : [];
-            if (flushMsg) {
+            if (flushMsg && (flushCalls.length > 0 || (flushMsg.content && flushMsg.content.trim()))) {
               messages.push({
                 role: 'assistant',
                 content: flushMsg.content ?? '',
@@ -710,8 +816,10 @@ export function ArtifactTestView({
               });
               if (flushCalls.length > 0) {
                 await executeLlamaToolCalls(maxTurns, flushCalls, 0);
-              } else if (!finalMessage && flushMsg.content) {
-                finalMessage = flushMsg.content.trim();
+              } else if (!finalMessage) {
+                finalMessage =
+                  stripThinkText(flushMsg.content || '') ||
+                  stripThinkText(flushMsg.reasoning_content || '');
               }
             }
           }
@@ -722,10 +830,11 @@ export function ArtifactTestView({
 
       if (!finalMessage) {
         try {
+          compactLlamaMessages(false);
           messages.push({
             role: 'user',
             content:
-              'Tool budget reached or previous response was empty. Write your final_message.md response now in plain Markdown (no tool calls): summarize your engineering findings, exact deliverable path(s) created (if any), and any remaining blockers.',
+              'Tool budget reached or previous response was empty. Stop calling tools and write your final_message.md response now in plain Markdown: summarize your engineering findings, exact deliverable path(s) created (if any), and any remaining blockers.',
           });
           const wrapResp = await fetch(`${cleanEndpoint}/chat/completions`, {
             method: 'POST',
@@ -736,20 +845,22 @@ export function ArtifactTestView({
             body: JSON.stringify({
               model: llamaModel,
               messages,
-              max_tokens: llamaMaxTokens,
+              max_tokens: Math.min(llamaMaxTokens, 4096),
               temperature: 0.2,
             }),
           });
           if (wrapResp.ok) {
             const wrapData = await safeReadJson<{
-              choices?: Array<{ message?: { content?: string | null } }>;
+              choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
               usage?: { prompt_tokens?: number; completion_tokens?: number };
             }>(wrapResp, 'Local model wrap-up turn');
             const wIn = Number(wrapData.usage?.prompt_tokens || 0);
             const wOut = Number(wrapData.usage?.completion_tokens || 0);
             totalIn += wIn;
             totalOut += wOut;
-            finalMessage = (wrapData.choices?.[0]?.message?.content || '').trim();
+            finalMessage =
+              stripThinkText(wrapData.choices?.[0]?.message?.content || '') ||
+              stripThinkText(wrapData.choices?.[0]?.message?.reasoning_content || '');
           }
         } catch {
           // fall through to deterministic fallback below
