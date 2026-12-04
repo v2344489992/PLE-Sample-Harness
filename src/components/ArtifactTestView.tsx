@@ -1,8 +1,8 @@
 import { AlertTriangle, Check, Copy, Download, FileText, Play, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LLAMA_MODEL_SPECS, PROVIDER_PRESETS } from '../engine/presets';
 import { OFFLINE_29_DEV_TASKS } from '../engine/writeupData';
-import { FailureCategory, SubmissionConfig, VmMcpServerConfig } from '../types/ple';
+import { DevTaskRecord, FailureCategory, SubmissionConfig, VmMcpServerConfig } from '../types/ple';
 
 const FAILURE_CATEGORIES: FailureCategory[] = [
   'None',
@@ -17,6 +17,8 @@ const FAILURE_CATEGORIES: FailureCategory[] = [
 interface ArtifactTestViewProps {
   config: SubmissionConfig;
   focusedTaskId?: string | null;
+  initialRunScope?: 'single' | 'batch';
+  tasks?: DevTaskRecord[];
   onRecordTaskResult?: (
     taskId: string,
     summary: {
@@ -53,6 +55,40 @@ interface McpProbeResponse {
   reachableCount: number;
   totalTools: number;
   servers: McpProbeServerResult[];
+}
+
+interface DatasetStoreSummary {
+  dataDir: string;
+  hfConfigured: boolean;
+  nimConfigured: boolean;
+  tasksCount: number;
+  runsCount: number;
+  totalBytes: number;
+  cachedTasks: Array<{
+    taskId: string;
+    syncedAt: string;
+    fileCount: number;
+    testCount: number;
+    totalBytes: number;
+    hasRun: boolean;
+    lastUsable: boolean | null;
+    lastScore: number | null;
+    lastGradingStatus: string | null;
+  }>;
+}
+
+interface BatchRunRow {
+  taskId: string;
+  status: 'done' | 'error';
+  usable: boolean;
+  score: number | null;
+  gradingStatus: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+  gradingDetail: string;
+  tokensUsed: number;
+  runtimeSec: number;
+  deliverableCount: number;
+  failureCategory: FailureCategory;
+  error?: string;
 }
 
 interface GradingCriterionResult {
@@ -143,12 +179,15 @@ function stripThinkText(text: string): string {
 export function ArtifactTestView({
   config,
   focusedTaskId,
+  initialRunScope = 'single',
+  tasks,
   onRecordTaskResult,
 }: ArtifactTestViewProps) {
   const [status, setStatus] = useState<NimStatusResponse | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
 
+  const [runScope, setRunScope] = useState<'single' | 'batch'>(initialRunScope);
   const [testBackend, setTestBackend] = useState<TestBackendMode>(() =>
     config.architecture === 'custom-openai' && config.providerRoute !== 'local-llamacpp'
       ? 'self-test'
@@ -180,7 +219,18 @@ export function ArtifactTestView({
   const [hfConfigured, setHfConfigured] = useState<boolean>(false);
   const [streamingPreview, setStreamingPreview] = useState<boolean>(false);
   const [streamedPreviewFiles, setStreamedPreviewFiles] = useState<Array<{ path: string; size: number }>>([]);
+  const [streamSource, setStreamSource] = useState<'local-store' | 'huggingface' | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
+
+  const [datasetStatus, setDatasetStatus] = useState<DatasetStoreSummary | null>(null);
+  const [syncingStore, setSyncingStore] = useState<boolean>(false);
+  const [syncProgressText, setSyncProgressText] = useState<string | null>(null);
+  const [batchSubset, setBatchSubset] = useState<'cached' | 'untested' | 'all29'>('cached');
+  const [batchRunning, setBatchRunning] = useState<boolean>(false);
+  const [batchJobId, setBatchJobId] = useState<string | null>(null);
+  const [batchProgressText, setBatchProgressText] = useState<string | null>(null);
+  const [batchResults, setBatchResults] = useState<BatchRunRow[]>([]);
+  const batchCancelRef = useRef<boolean>(false);
 
   const [running, setRunning] = useState<boolean>(false);
   const [nimProgress, setNimProgress] = useState<string | null>(null);
@@ -223,22 +273,38 @@ export function ArtifactTestView({
     }
   };
 
+  useEffect(() => {
+    setRunScope(initialRunScope);
+    if (initialRunScope === 'batch' && testBackend === 'self-test') {
+      setTestBackend(config.providerRoute === 'local-llamacpp' ? 'llamacpp' : 'nim');
+    }
+  }, [initialRunScope, config.providerRoute, testBackend]);
+
+  const cachedTaskIdSet = useMemo(
+    () => new Set((datasetStatus?.cachedTasks || []).map((c) => c.taskId)),
+    [datasetStatus]
+  );
+  const selectedTaskIsCached = cachedTaskIdSet.has(selectedTaskId);
+
   const fetchHfTaskPreview = useCallback(async (id: string) => {
     const seq = ++previewSeqRef.current;
     setStreamingPreview(true);
     setStreamError(null);
+    setStreamSource(null);
     try {
       const resp = await fetch(`/api/hf/task/${encodeURIComponent(id)}`);
       const data = await safeReadJson<{
         error?: string;
+        source?: 'local-store' | 'huggingface';
         instruction?: string;
         files?: Array<{ path: string; size: number }>;
-      }>(resp, 'HF task stream');
+      }>(resp, 'Task loader');
       if (seq !== previewSeqRef.current) return;
       if (!resp.ok) {
-        setStreamError(data.error || `Failed streaming ${id} from Hugging Face.`);
+        setStreamError(data.error || `Failed loading ${id}.`);
         return;
       }
+      if (data.source) setStreamSource(data.source);
       if (data.instruction) {
         setCustomInstruction(data.instruction);
       } else {
@@ -247,7 +313,7 @@ export function ArtifactTestView({
       setStreamedPreviewFiles(Array.isArray(data.files) ? data.files : []);
     } catch (err) {
       if (seq !== previewSeqRef.current) return;
-      setStreamError(err instanceof Error ? err.message : 'Network error streaming Hugging Face task.');
+      setStreamError(err instanceof Error ? err.message : 'Network error loading task.');
     } finally {
       if (seq === previewSeqRef.current) {
         setStreamingPreview(false);
@@ -260,19 +326,20 @@ export function ArtifactTestView({
     if (focusedTaskId && focusedTaskId !== selectedTaskId) {
       setSelectedTaskId(focusedTaskId);
     }
-    if (hfConfigured && targetId) {
+    if (targetId && (hfConfigured || cachedTaskIdSet.has(targetId))) {
       fetchHfTaskPreview(targetId);
     }
-  }, [focusedTaskId, hfConfigured, fetchHfTaskPreview]);
+  }, [focusedTaskId, hfConfigured, cachedTaskIdSet, fetchHfTaskPreview]);
 
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
     setStatusError(null);
     try {
-      const [nimResp, hfResp, vmResp] = await Promise.all([
+      const [nimResp, hfResp, vmResp, dsResp] = await Promise.all([
         fetch('/api/nim/status'),
         fetch('/api/hf/status'),
         fetch('/api/vm/status'),
+        fetch('/api/dataset/status'),
       ]);
       if (!nimResp.ok) {
         throw new Error(`Status check failed (${nimResp.status})`);
@@ -289,6 +356,10 @@ export function ArtifactTestView({
           'VM status'
         );
         setEnvMcpServers(Array.isArray(vmData.envMcpServers) ? vmData.envMcpServers : []);
+      }
+      if (dsResp.ok) {
+        const dsData = await safeReadJson<DatasetStoreSummary>(dsResp, 'Dataset store status');
+        setDatasetStatus(dsData);
       }
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Unable to reach test backend.');
@@ -337,9 +408,10 @@ export function ArtifactTestView({
   const handleTaskChange = (id: string) => {
     setSelectedTaskId(id);
     setStreamedPreviewFiles([]);
+    setStreamSource(null);
     setStreamError(null);
     setCustomInstruction('');
-    if (hfConfigured) {
+    if (hfConfigured || cachedTaskIdSet.has(id)) {
       fetchHfTaskPreview(id);
     }
   };
@@ -472,12 +544,11 @@ export function ArtifactTestView({
     }
   };
 
-  const handleRunLlamaTest = async () => {
-    setRunning(true);
-    setRunError(null);
-    setResult(null);
-    setSavedToTracker(false);
-
+  const runSingleLlamaTask = async (
+    targetTaskId: string,
+    instrOverride: string,
+    specOverride: string
+  ): Promise<NimTestResult> => {
     const startedAt = Date.now();
     const trace: NimTestResult['trace'] = [];
     let sessionId: string | null = null;
@@ -487,9 +558,7 @@ export function ArtifactTestView({
 
     const cleanEndpoint = llamaEndpoint.trim().replace(/\/+$/, '');
     if (!cleanEndpoint) {
-      setRunError('Enter a valid llama-server OpenAI-compatible base URL (e.g. http://127.0.0.1:8080/v1).');
-      setRunning(false);
-      return;
+      throw new Error('Enter a valid llama-server OpenAI-compatible base URL (e.g. http://127.0.0.1:8080/v1).');
     }
 
     try {
@@ -497,13 +566,14 @@ export function ArtifactTestView({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          taskId: selectedTaskId,
-          starterSpec,
+          taskId: targetTaskId,
+          starterSpec: specOverride,
           mcpServers: getActiveMcpPayload(),
         }),
       });
       const sessionData = await safeReadJson<{
         error?: string;
+        source?: 'local-store' | 'huggingface';
         sessionId?: string;
         instruction?: string;
         seedFiles?: string[];
@@ -516,24 +586,24 @@ export function ArtifactTestView({
       }
       sessionId = sessionData.sessionId as string;
 
-      const isPlaceholder = /^Solve dev task\s+/i.test(customInstruction.trim());
+      const isPlaceholder = /^Solve dev task\s+/i.test(instrOverride.trim());
       const effectiveInstruction =
-        (!isPlaceholder && customInstruction.trim()) ||
+        (!isPlaceholder && instrOverride.trim()) ||
         (typeof sessionData.instruction === 'string' && sessionData.instruction.trim()) ||
-        customInstruction.trim();
+        instrOverride.trim();
       if (!effectiveInstruction) {
-        throw new Error(`No dataset instruction.md loaded for task "${selectedTaskId}".`);
+        throw new Error(`No dataset instruction.md loaded for task "${targetTaskId}".`);
       }
 
       trace.push({
         step: 1,
         direction: 'orchestrator->harness',
         type: 'task',
-        summary: `Initialized sandbox for ${selectedTaskId} targeting ${cleanEndpoint} (${llamaModel})`,
+        summary: `Initialized sandbox for ${targetTaskId} (${sessionData.source || 'hf'}) targeting ${cleanEndpoint} (${llamaModel})`,
         payload: {
           type: 'task',
           protocol: 1,
-          session: selectedTaskId,
+          session: targetTaskId,
           seedFiles: sessionData.seedFiles,
         },
       });
@@ -962,6 +1032,9 @@ export function ArtifactTestView({
           model: llamaModel,
           systemPrompt: sysPrompt,
           finalMessage,
+          durationMs: Date.now() - startedAt,
+          inputTokens: totalIn,
+          outputTokens: totalOut,
         }),
       });
       sessionId = null;
@@ -1080,6 +1153,27 @@ export function ArtifactTestView({
         files: producedList,
         trace,
       };
+      return typed;
+    } catch (err) {
+      if (sessionId) {
+        fetch('/api/sandbox/finish', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId, model: llamaModel }),
+        }).catch(() => {});
+      }
+      throw err;
+    }
+  };
+
+  const handleRunLlamaTest = async () => {
+    setRunning(true);
+    setRunError(null);
+    setResult(null);
+    setSavedToTracker(false);
+    try {
+      const typed = await runSingleLlamaTask(selectedTaskId, customInstruction, starterSpec);
+      const modelTag = typed.suggestedFailureCategory || (typed.manifestPreview.usable ? 'None' : 'Stopped Early');
       setResult(typed);
       setSelectedFailureCategory(modelTag);
       const deliverable = typed.files.find((f) => f.isDeliverable || isDeliverableFilePath(f.path));
@@ -1097,24 +1191,284 @@ export function ArtifactTestView({
           gradingStatus: typed.grading?.status ?? (typed.manifestPreview.usable ? 'ungraded' : 'graded'),
           gradingDetail: typed.grading?.detail,
           failureCategory: modelTag,
-          failureReason,
+          failureReason: typed.failureReason,
         });
         setSavedToTracker(true);
       }
+      void fetchStatus();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed contacting local llama-server.';
       setRunError(
         `${msg}\n\nVerify llama-server is running with --jinja --host 0.0.0.0 --port 8080 and accepts requests from this browser origin.`
       );
-      if (sessionId) {
-        fetch('/api/sandbox/finish', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId, model: llamaModel }),
-        }).catch(() => {});
-      }
     } finally {
       setRunning(false);
+    }
+  };
+
+  const batchQueuedTaskIds = useMemo(() => {
+    const all29 = (tasks && tasks.length > 0 ? tasks : OFFLINE_29_DEV_TASKS).map((t) => t.id);
+    if (batchSubset === 'cached') {
+      const cached = Array.from(cachedTaskIdSet);
+      return cached.length > 0 ? cached : [];
+    }
+    if (batchSubset === 'untested') {
+      const taskStatusMap = new Map((tasks || []).map((t) => [t.id, t.status]));
+      return all29.filter((id) => {
+        const st = taskStatusMap.get(id);
+        return !st || st === 'untested' || st === 'missing' || st === 'failed';
+      });
+    }
+    return all29;
+  }, [batchSubset, cachedTaskIdSet, tasks]);
+
+  const handleSyncStoreOnce = async () => {
+    setSyncingStore(true);
+    setRunError(null);
+    setSyncProgressText('Starting single-location download of all 29 tasks...');
+    try {
+      const allIds = (tasks && tasks.length > 0 ? tasks : OFFLINE_29_DEV_TASKS).map((t) => t.id);
+      const startResp = await fetch('/api/dataset/sync/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskIds: allIds, forceRefresh: false }),
+      });
+      const startData = await safeReadJson<{ jobId?: string; error?: string }>(startResp, 'Dataset sync start');
+      if (!startResp.ok || !startData.jobId) {
+        throw new Error(startData.error || `Dataset sync failed (HTTP ${startResp.status})`);
+      }
+      const jid = startData.jobId;
+      for (let poll = 0; poll < 3600; poll++) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const stResp = await fetch(`/api/dataset/sync/status/${encodeURIComponent(jid)}`);
+        if (!stResp.ok) break;
+        const st = await safeReadJson<{
+          status: 'running' | 'done' | 'error' | 'cancelled';
+          totalTasks: number;
+          completedCount: number;
+          syncedCount: number;
+          skippedCachedCount: number;
+          bytesDownloaded: number;
+          currentTaskId: string | null;
+          failedTasks?: Array<{ taskId: string; error: string }>;
+          error?: string;
+        }>(stResp, 'Dataset sync status');
+        const mb = (st.bytesDownloaded / 1048576).toFixed(1);
+        setSyncProgressText(
+          `${st.completedCount}/${st.totalTasks} checked · ${st.syncedCount} downloaded (${mb} MB), ${st.skippedCachedCount} cached${
+            st.currentTaskId ? ` · ${st.currentTaskId}` : ''
+          }`
+        );
+        if (st.status !== 'running') {
+          if (st.status === 'error') setRunError(st.error || 'Dataset store sync failed.');
+          else if (st.failedTasks && st.failedTasks.length > 0) {
+            setRunError(`${st.failedTasks.length} task(s) failed to sync (first: ${st.failedTasks[0].taskId}: ${st.failedTasks[0].error}).`);
+          }
+          break;
+        }
+      }
+      await fetchStatus();
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : 'Failed syncing dataset store.');
+    } finally {
+      setSyncingStore(false);
+    }
+  };
+
+  const handleRunBatchInference = async () => {
+    if (batchQueuedTaskIds.length === 0) {
+      setRunError('No tasks matched the selected batch filter. Download tasks into the local store first.');
+      return;
+    }
+    setBatchRunning(true);
+    setRunError(null);
+    setBatchResults([]);
+    batchCancelRef.current = false;
+
+    if (testBackend === 'nim') {
+      setBatchProgressText(`Starting batch NIM inference (${batchQueuedTaskIds.length} tasks)...`);
+      try {
+        const startResp = await fetch('/api/nim/batch-inference/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            taskIds: batchQueuedTaskIds,
+            modelId: selectedModel,
+            systemPrompt: config.systemPrompt,
+            maxTokens: Math.min(Math.max(config.maxTokens, 8192), 16384),
+            fallbackOnOverload,
+            mcpServers: getActiveMcpPayload(),
+          }),
+        });
+        const startData = await safeReadJson<{ batchId?: string; totalTasks?: number; error?: string }>(
+          startResp,
+          'Batch inference start'
+        );
+        if (!startResp.ok || !startData.batchId) {
+          throw new Error(startData.error || `Failed starting batch inference (HTTP ${startResp.status})`);
+        }
+        const bid = startData.batchId;
+        setBatchJobId(bid);
+
+        const recordedSet = new Set<string>();
+        for (let poll = 0; poll < 10800; poll++) {
+          await new Promise((r) => setTimeout(r, 2000));
+          const stResp = await fetch(`/api/nim/batch-inference/status/${encodeURIComponent(bid)}`);
+          if (!stResp.ok) break;
+          const st = await safeReadJson<{
+            status: 'running' | 'done' | 'cancelled' | 'error';
+            totalTasks: number;
+            completedCount: number;
+            currentTaskId: string | null;
+            currentTaskMessage?: string;
+            results: Array<{
+              taskId: string;
+              status: 'done' | 'error';
+              usable: boolean;
+              score: number | null;
+              gradingStatus: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+              gradingDetail: string;
+              tokensUsed: number;
+              runtimeSec: number;
+              deliverableCount: number;
+              finalMessage: string;
+              failureCategory: string;
+              failureReason: string;
+              error?: string;
+            }>;
+            error?: string;
+          }>(stResp, 'Batch inference status');
+
+          const mappedRows: BatchRunRow[] = (st.results || []).map((r) => ({
+            taskId: r.taskId,
+            status: r.status,
+            usable: r.usable,
+            score: r.score,
+            gradingStatus: r.gradingStatus,
+            gradingDetail: r.gradingDetail,
+            tokensUsed: r.tokensUsed,
+            runtimeSec: r.runtimeSec,
+            deliverableCount: r.deliverableCount,
+            failureCategory: FAILURE_CATEGORIES.includes(r.failureCategory as FailureCategory)
+              ? (r.failureCategory as FailureCategory)
+              : 'Other',
+            error: r.error,
+          }));
+          setBatchResults(mappedRows);
+
+          for (const r of st.results || []) {
+            if (!recordedSet.has(r.taskId)) {
+              recordedSet.add(r.taskId);
+              if (onRecordTaskResult) {
+                onRecordTaskResult(r.taskId, {
+                  tokensUsed: r.tokensUsed,
+                  runtimeSec: r.runtimeSec,
+                  finalMessage: r.finalMessage,
+                  deliverableCount: r.deliverableCount,
+                  usable: r.usable,
+                  score: r.score,
+                  gradingStatus: r.gradingStatus,
+                  gradingDetail: r.gradingDetail,
+                  failureCategory: FAILURE_CATEGORIES.includes(r.failureCategory as FailureCategory)
+                    ? (r.failureCategory as FailureCategory)
+                    : 'Other',
+                  failureReason: r.failureReason,
+                });
+              }
+            }
+          }
+
+          setBatchProgressText(
+            `${st.completedCount}/${st.totalTasks} complete${
+              st.currentTaskId ? ` · running ${st.currentTaskId} (${st.currentTaskMessage || 'working...'})` : ''
+            }`
+          );
+          if (st.status !== 'running') {
+            if (st.status === 'error') setRunError(st.error || 'Batch NIM inference failed.');
+            break;
+          }
+        }
+        await fetchStatus();
+      } catch (err) {
+        setRunError(err instanceof Error ? err.message : 'Batch NIM inference failed.');
+      } finally {
+        setBatchRunning(false);
+        setBatchJobId(null);
+      }
+      return;
+    }
+
+    // Local llama.cpp sequential inference across stored tasks
+    const rows: BatchRunRow[] = [];
+    try {
+      for (let i = 0; i < batchQueuedTaskIds.length; i++) {
+        if (batchCancelRef.current) {
+          setBatchProgressText(`Cancelled after ${i}/${batchQueuedTaskIds.length} task(s).`);
+          break;
+        }
+        const tid = batchQueuedTaskIds[i];
+        setBatchProgressText(`Running ${i + 1}/${batchQueuedTaskIds.length} · ${tid} via ${llamaModel}`);
+        try {
+          const typed = await runSingleLlamaTask(tid, '', '');
+          const deliverableCount = typed.files.filter((f) => f.isDeliverable || isDeliverableFilePath(f.path)).length;
+          const failureCategory = typed.suggestedFailureCategory || (typed.manifestPreview.usable ? 'None' : 'Stopped Early');
+          const row: BatchRunRow = {
+            taskId: tid,
+            status: 'done',
+            usable: typed.manifestPreview.usable,
+            score: typed.grading?.score ?? (typed.manifestPreview.usable ? null : 0),
+            gradingStatus: typed.grading?.status ?? (typed.manifestPreview.usable ? 'ungraded' : 'graded'),
+            gradingDetail: typed.grading?.detail || '',
+            tokensUsed: typed.usage.input_tokens + typed.usage.output_tokens,
+            runtimeSec: Number((typed.durationMs / 1000).toFixed(1)),
+            deliverableCount,
+            failureCategory,
+          };
+          rows.push(row);
+          setBatchResults([...rows]);
+          if (onRecordTaskResult) {
+            onRecordTaskResult(tid, {
+              tokensUsed: row.tokensUsed,
+              runtimeSec: row.runtimeSec,
+              finalMessage: typed.finalMessage,
+              deliverableCount,
+              usable: row.usable,
+              score: row.score,
+              gradingStatus: row.gradingStatus,
+              gradingDetail: row.gradingDetail,
+              failureCategory,
+              failureReason: typed.failureReason,
+            });
+          }
+        } catch (taskErr) {
+          const msg = taskErr instanceof Error ? taskErr.message : 'Local model inference failed.';
+          const errRow: BatchRunRow = {
+            taskId: tid,
+            status: 'error',
+            usable: false,
+            score: 0,
+            gradingStatus: 'graded',
+            gradingDetail: msg,
+            tokensUsed: 0,
+            runtimeSec: 0,
+            deliverableCount: 0,
+            failureCategory: 'Other',
+            error: msg,
+          };
+          rows.push(errRow);
+          setBatchResults([...rows]);
+        }
+      }
+      await fetchStatus();
+    } finally {
+      setBatchRunning(false);
+    }
+  };
+
+  const handleCancelBatchInference = async () => {
+    batchCancelRef.current = true;
+    if (batchJobId) {
+      await fetch(`/api/nim/batch-inference/cancel/${encodeURIComponent(batchJobId)}`, { method: 'POST' }).catch(() => {});
     }
   };
 
@@ -1182,17 +1536,17 @@ export function ArtifactTestView({
   return (
     <div className="space-y-6">
       {/* Server Key Readiness Notice */}
-      {testBackend !== 'self-test' && !loadingStatus && !hfConfigured && (
+      {testBackend !== 'self-test' && !loadingStatus && !hfConfigured && !(runScope === 'single' && selectedTaskIsCached) && !(runScope === 'batch' && (datasetStatus?.tasksCount || 0) > 0) && (
         <div className="bg-[#111A2B] border border-amber-500/40 rounded-lg p-5 flex items-start gap-3">
           <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div className="text-xs leading-relaxed">
             <div className="font-semibold text-amber-300">
-              HF_TOKEN is not set in server environment
+              HF_TOKEN is not set in server environment (and no local dataset store cached yet)
             </div>
             <p className="text-slate-300 mt-1">
               Add <span className="font-mono text-slate-100">HF_TOKEN</span> in AI Studio{' '}
-              <span className="font-medium text-slate-100">Settings → Secrets</span> with read access to{' '}
-              <span className="font-mono text-slate-100">google/physical-engineerings-last-exam</span> to stream dataset tasks, or run the local{' '}
+              <span className="font-medium text-slate-100">Settings → Secrets</span> or your VM <span className="font-mono text-slate-100">.env</span> to download tasks once into{' '}
+              <span className="font-mono text-slate-100">{datasetStatus?.dataDir || './data/ple_dataset'}</span>, or run the local{' '}
               <span className="font-medium text-slate-100">custom-openai Harness Test</span>.
             </p>
           </div>
@@ -1229,16 +1583,47 @@ export function ArtifactTestView({
             <h2 className="text-base font-semibold text-slate-100">
               {testBackend === 'self-test'
                 ? 'custom-openai Harness Verification Suite'
-                : `Run 1 Task First (${testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})`}
+                : runScope === 'batch'
+                ? `Batch Inference from Single Store (${testBackend === 'nim' ? 'NVIDIA NIM' : 'Local llama.cpp'})`
+                : `Run 1 Task (${testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})`}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
               {testBackend === 'self-test'
                 ? 'Validates custom-openai-harness against ple/kit/spec.py, serve.py tool calls, MCP discovery, remedy, compaction, cancel, and live Protocol v1 WebSocket frames.'
-                : 'Validates custom-openai tool calling (bash, read_file, write_file, edit_file) and deliverable output on a streamed dataset task.'}
+                : runScope === 'batch'
+                ? 'Downloads all dataset files once into PLE_DATA_DIR, then runs inference sequentially per task and persists outputs in runs/.'
+                : 'Validates custom-openai tool calling and deliverable output from your single local dataset store or Hugging Face stream.'}
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {testBackend !== 'self-test' && (
+              <div className="inline-flex p-0.5 bg-[#0B111E] border border-slate-800 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setRunScope('single')}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    runScope === 'single'
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  Single Task
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRunScope('batch')}
+                  className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    runScope === 'batch'
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  Batch (Local Store)
+                </button>
+              </div>
+            )}
+
             <div className="inline-flex p-0.5 bg-[#0B111E] border border-slate-800 rounded-md">
               <button
                 type="button"
@@ -1282,7 +1667,7 @@ export function ArtifactTestView({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
-              <span>Refresh Secrets</span>
+              <span>Refresh</span>
             </button>
           </div>
         </div>
@@ -1308,9 +1693,10 @@ export function ArtifactTestView({
         <>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {runScope === 'single' ? (
           <div>
             <label htmlFor="nim-task" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Dataset Task ID (29 Official Public Dev Tasks · HF Streaming)
+              Dataset Task ID (29 Official Public Dev Tasks · Local Store / HF)
             </label>
             <div className="flex gap-2">
               <select
@@ -1324,7 +1710,7 @@ export function ArtifactTestView({
                 <optgroup label="29 Official Public Dev Tasks (google/physical-engineerings-last-exam)">
                   {OFFLINE_29_DEV_TASKS.map((t) => (
                     <option key={t.id} value={t.id}>
-                      {t.id} ({t.domain})
+                      {t.id} ({t.domain}){cachedTaskIdSet.has(t.id) ? ' [Cached]' : ''}
                     </option>
                   ))}
                 </optgroup>
@@ -1345,12 +1731,20 @@ export function ArtifactTestView({
               <button
                 type="button"
                 onClick={() => fetchHfTaskPreview(selectedTaskId)}
-                disabled={streamingPreview || !hfConfigured}
-                title={hfConfigured ? 'Stream instruction.md and input files for this dataset task' : 'Set HF_TOKEN in Secrets first'}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-50 text-amber-300 rounded-md whitespace-nowrap"
+                disabled={streamingPreview || (!hfConfigured && !selectedTaskIsCached)}
+                title={
+                  selectedTaskIsCached
+                    ? 'Load instruction.md and files from single local dataset store'
+                    : hfConfigured
+                    ? 'Stream instruction.md and input files for this dataset task'
+                    : 'Set HF_TOKEN in Secrets or sync task to local store first'
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-50 text-amber-300 rounded-md whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>{streamingPreview ? 'Streaming...' : 'Stream Task from HF'}</span>
+                <span>
+                  {streamingPreview ? 'Loading...' : selectedTaskIsCached ? 'Load from Store' : 'Stream from HF'}
+                </span>
               </button>
             </div>
             {streamError && (
@@ -1358,12 +1752,72 @@ export function ArtifactTestView({
             )}
             {streamedPreviewFiles.length > 0 && (
               <div className="mt-2 text-[11px] text-emerald-400 font-mono">
-                Streamed {streamedPreviewFiles.length} file(s):{' '}
+                {streamSource === 'local-store' ? 'Local store' : 'Streamed'} ({streamedPreviewFiles.length} file(s)):{' '}
                 {streamedPreviewFiles.slice(0, 5).map((f) => f.path).join(', ')}
                 {streamedPreviewFiles.length > 5 ? ` (+${streamedPreviewFiles.length - 5} more)` : ''}
               </div>
             )}
           </div>
+          ) : (
+          <div className="bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-100">
+                  Single Local Dataset Store (<span className="font-mono text-amber-300">{datasetStatus?.dataDir || './data/ple_dataset'}</span>)
+                </div>
+                <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
+                  {datasetStatus?.tasksCount ?? 0} task(s) stored
+                  <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                  {((datasetStatus?.totalBytes || 0) / 1048576).toFixed(1)} MB
+                  <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                  {datasetStatus?.runsCount ?? 0} run output(s) saved
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleSyncStoreOnce()}
+                disabled={syncingStore || !hfConfigured}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-50 text-emerald-300 rounded whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3 h-3" />
+                <span>{syncingStore ? 'Storing Tasks...' : 'Download All 29 Once'}</span>
+              </button>
+            </div>
+            {syncProgressText && (
+              <div className="text-[11px] font-mono text-amber-300">{syncProgressText}</div>
+            )}
+            <div>
+              <span className="block text-[11px] font-medium text-slate-300 mb-1.5">
+                Batch Inference Task Subset
+              </span>
+              <div className="inline-flex p-0.5 bg-[#111A2B] border border-slate-800 rounded-md gap-1">
+                {(
+                  [
+                    ['cached', `Cached (${cachedTaskIdSet.size})`],
+                    ['untested', 'Untested'],
+                    ['all29', 'All 29'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setBatchSubset(key)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                      batchSubset === key
+                        ? 'bg-amber-500 text-slate-950 font-semibold'
+                        : 'text-slate-400 hover:text-slate-100'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-1.5">
+                {batchQueuedTaskIds.length} task(s) queued for sequential inference
+              </div>
+            </div>
+          </div>
+          )}
 
           {testBackend === 'nim' ? (
             <div>
@@ -1459,33 +1913,35 @@ export function ArtifactTestView({
           )}
         </div>
 
-        <div className="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div>
-            <label htmlFor="nim-instr" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Task Instruction
-            </label>
-            <textarea
-              id="nim-instr"
-              rows={4}
-              value={customInstruction}
-              onChange={(e) => setCustomInstruction(e.target.value)}
-              className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500 leading-relaxed"
-            />
+        {runScope === 'single' && (
+          <div className="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="nim-instr" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Task Instruction
+              </label>
+              <textarea
+                id="nim-instr"
+                rows={4}
+                value={customInstruction}
+                onChange={(e) => setCustomInstruction(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500 leading-relaxed"
+              />
+            </div>
+            <div>
+              <label htmlFor="nim-spec" className="block text-xs font-medium text-slate-300 mb-1.5">
+                Optional Extra Guidance File (extra_spec.txt)
+              </label>
+              <textarea
+                id="nim-spec"
+                rows={4}
+                value={starterSpec}
+                onChange={(e) => setStarterSpec(e.target.value)}
+                placeholder="Optional notes or constraints written to extra_spec.txt alongside task files..."
+                className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-amber-500 leading-relaxed"
+              />
+            </div>
           </div>
-          <div>
-            <label htmlFor="nim-spec" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Optional Extra Guidance File (extra_spec.txt)
-            </label>
-            <textarea
-              id="nim-spec"
-              rows={4}
-              value={starterSpec}
-              onChange={(e) => setStarterSpec(e.target.value)}
-              placeholder="Optional notes or constraints written to extra_spec.txt alongside streamed dataset files..."
-              className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-amber-500 leading-relaxed"
-            />
-          </div>
-        </div>
+        )}
 
         <div className="mt-4 bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -1627,50 +2083,145 @@ export function ArtifactTestView({
                 {status?.configured ? 'NVIDIA_API_KEY OK' : 'NVIDIA_API_KEY unset'}
               </span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span className={hfConfigured ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
-                {hfConfigured ? 'HF_TOKEN OK' : 'HF_TOKEN unset'}
+              <span className={hfConfigured || selectedTaskIsCached ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
+                {selectedTaskIsCached && runScope === 'single'
+                  ? 'Local Store OK'
+                  : hfConfigured
+                  ? 'HF_TOKEN OK'
+                  : 'HF_TOKEN unset'}
               </span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span>Dataset-only Python 3.11 workdir</span>
+              <span>Outputs saved to runs/</span>
             </div>
           ) : (
             <div className="text-xs text-slate-400">
               <span className="text-emerald-400 font-medium">Browser-direct /v1/chat/completions</span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span className={hfConfigured ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
-                {hfConfigured ? 'HF_TOKEN OK' : 'HF_TOKEN unset'}
+              <span className={hfConfigured || selectedTaskIsCached ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
+                {selectedTaskIsCached && runScope === 'single'
+                  ? 'Local Store OK'
+                  : hfConfigured
+                  ? 'HF_TOKEN OK'
+                  : 'HF_TOKEN unset'}
               </span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span>Dataset-only Python 3.11 sandbox (/api/sandbox/*)</span>
+              <span>Sandbox (/api/sandbox/*) + runs/ persistence</span>
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => {
-              if (testBackend === 'self-test') void handleRunSelfTest();
-              else if (testBackend === 'nim') void handleRunNimTest();
-              else void handleRunLlamaTest();
-            }}
-            disabled={
-              running ||
-              (testBackend !== 'self-test' && (!hfConfigured || (testBackend === 'nim' && !status?.configured)))
-            }
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>
-              {running
-                ? nimProgress || 'Running...'
-                : testBackend === 'self-test'
-                ? 'Run custom-openai Harness Test'
-                : testBackend === 'nim'
-                ? 'Run 1-Artifact Test (NIM)'
-                : 'Run 1-Artifact Test (llama.cpp)'}
-            </span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {runScope === 'batch' && batchRunning && (
+              <button
+                type="button"
+                onClick={() => void handleCancelBatchInference()}
+                className="px-3 py-2 text-xs font-medium bg-[#162032] border border-red-500/40 text-red-300 rounded-md whitespace-nowrap shrink-0"
+              >
+                Stop Batch
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (testBackend === 'self-test') void handleRunSelfTest();
+                else if (runScope === 'batch') void handleRunBatchInference();
+                else if (testBackend === 'nim') void handleRunNimTest();
+                else void handleRunLlamaTest();
+              }}
+              disabled={
+                running ||
+                batchRunning ||
+                syncingStore ||
+                (testBackend !== 'self-test' &&
+                  runScope === 'single' &&
+                  ((!hfConfigured && !selectedTaskIsCached) || (testBackend === 'nim' && !status?.configured))) ||
+                (testBackend !== 'self-test' &&
+                  runScope === 'batch' &&
+                  (batchQueuedTaskIds.length === 0 || (testBackend === 'nim' && !status?.configured)))
+              }
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>
+                {running
+                  ? nimProgress || 'Running...'
+                  : batchRunning
+                  ? batchProgressText || 'Running Batch...'
+                  : testBackend === 'self-test'
+                  ? 'Run custom-openai Harness Test'
+                  : runScope === 'batch'
+                  ? `Run Batch Inference (${batchQueuedTaskIds.length})`
+                  : testBackend === 'nim'
+                  ? 'Run 1-Artifact Test (NIM)'
+                  : 'Run 1-Artifact Test (llama.cpp)'}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
+
+      {(batchProgressText || batchResults.length > 0) && (
+        <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-slate-100">
+                Sequential Batch Inference Results
+              </div>
+              {batchProgressText && (
+                <div className="text-[11px] font-mono text-amber-300 mt-0.5">{batchProgressText}</div>
+              )}
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-400">
+              {batchResults.filter((r) => r.usable).length} usable / {batchResults.length} finished
+            </div>
+          </div>
+          {batchResults.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-800/90 text-slate-400 bg-[#0D1524]">
+                    <th className="py-2 px-4 font-medium">Task ID</th>
+                    <th className="py-2 px-3 font-medium">Outcome</th>
+                    <th className="py-2 px-3 font-medium text-right">Score</th>
+                    <th className="py-2 px-3 font-medium text-right">Tokens</th>
+                    <th className="py-2 px-3 font-medium text-right">Runtime</th>
+                    <th className="py-2 px-4 font-medium">Note</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {batchResults.map((row) => (
+                    <tr key={row.taskId} className="h-9 hover:bg-slate-800/35">
+                      <td className="py-2 px-4 font-mono text-slate-100">{row.taskId}</td>
+                      <td
+                        className={`py-2 px-3 font-medium ${
+                          row.status === 'error'
+                            ? 'text-red-400'
+                            : row.usable
+                            ? 'text-emerald-400'
+                            : 'text-amber-300'
+                        }`}
+                      >
+                        {row.status === 'error' ? 'Error' : row.usable ? `Usable (${row.deliverableCount})` : 'No Deliverable'}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-200">
+                        {row.score !== null ? row.score.toFixed(2) : row.gradingStatus === 'docker-required' ? 'Docker Req' : '—'}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                        {row.tokensUsed.toLocaleString()}
+                      </td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                        {row.runtimeSec.toFixed(1)}s
+                      </td>
+                      <td className="py-2 px-4 text-[11px] text-slate-400 truncate max-w-[320px]">
+                        {row.error || row.gradingDetail || row.failureCategory}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {runError && (
         <div className="bg-[#111A2B] border border-red-500/40 rounded-lg p-4 space-y-3">

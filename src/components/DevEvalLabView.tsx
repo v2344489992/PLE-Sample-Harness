@@ -1,5 +1,5 @@
-import { Check, Copy, FolderUp, RefreshCw, Search } from 'lucide-react';
-import { ChangeEvent, useMemo, useRef, useState } from 'react';
+import { Check, Copy, Download, FolderUp, Play, RefreshCw, Search } from 'lucide-react';
+import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { inferDomain, parseImportedArtifactsFiles } from '../engine/artifactParser';
 import {
   DevLabSubTab,
@@ -9,6 +9,27 @@ import {
 } from '../types/ple';
 import { ArtifactTestView } from './ArtifactTestView';
 import { ProtocolLabView } from './ProtocolLabView';
+
+interface DatasetStoreTaskSummary {
+  taskId: string;
+  syncedAt: string;
+  fileCount: number;
+  testCount: number;
+  totalBytes: number;
+  hasRun: boolean;
+  lastUsable: boolean | null;
+  lastScore: number | null;
+  lastGradingStatus: string | null;
+}
+
+interface DatasetStoreStatus {
+  dataDir: string;
+  hfConfigured: boolean;
+  tasksCount: number;
+  runsCount: number;
+  totalBytes: number;
+  cachedTasks: DatasetStoreTaskSummary[];
+}
 
 interface DevEvalLabViewProps {
   config: SubmissionConfig;
@@ -38,10 +59,102 @@ export function DevEvalLabView({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | DevTaskRecord['status']>('all');
   const [focusTaskId, setFocusTaskId] = useState<string>(tasks[0]?.id || 'backfeed-energization-reply');
+  const [defaultRunScope, setDefaultRunScope] = useState<'single' | 'batch'>('single');
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [copiedFocusCmd, setCopiedFocusCmd] = useState(false);
   const dirInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [storeStatus, setStoreStatus] = useState<DatasetStoreStatus | null>(null);
+  const [downloadingStore, setDownloadingStore] = useState(false);
+  const [syncJobId, setSyncJobId] = useState<string | null>(null);
+  const [syncProgressText, setSyncProgressText] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const fetchStoreStatus = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/dataset/status');
+      if (!resp.ok) return;
+      const data = (await resp.json()) as DatasetStoreStatus & { ok?: boolean };
+      setStoreStatus(data);
+    } catch {
+      // ignore initial status fetch errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchStoreStatus();
+  }, [fetchStoreStatus]);
+
+  const cachedTaskIdSet = useMemo(
+    () => new Set((storeStatus?.cachedTasks || []).map((c) => c.taskId)),
+    [storeStatus]
+  );
+
+  const handleDownloadAllOnce = async () => {
+    setDownloadingStore(true);
+    setSyncError(null);
+    setSyncProgressText('Starting dataset sync into local store...');
+    try {
+      const startResp = await fetch('/api/dataset/sync/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          taskIds: tasks.map((t) => t.id),
+          forceRefresh: false,
+        }),
+      });
+      const startData = (await startResp.json()) as { ok?: boolean; jobId?: string; totalTasks?: number; error?: string };
+      if (!startResp.ok || !startData.jobId) {
+        setSyncError(startData.error || `Sync failed (HTTP ${startResp.status})`);
+        return;
+      }
+      const jid = startData.jobId;
+      setSyncJobId(jid);
+
+      for (let poll = 0; poll < 3600; poll++) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const stResp = await fetch(`/api/dataset/sync/status/${encodeURIComponent(jid)}`);
+        if (!stResp.ok) break;
+        const st = (await stResp.json()) as {
+          status: 'running' | 'done' | 'error' | 'cancelled';
+          totalTasks: number;
+          completedCount: number;
+          syncedCount: number;
+          skippedCachedCount: number;
+          bytesDownloaded: number;
+          currentTaskId: string | null;
+          failedTasks?: Array<{ taskId: string; error: string }>;
+          error?: string;
+        };
+        const mb = (st.bytesDownloaded / 1048576).toFixed(1);
+        setSyncProgressText(
+          `${st.completedCount}/${st.totalTasks} checked · ${st.syncedCount} downloaded (${mb} MB), ${st.skippedCachedCount} already cached${
+            st.currentTaskId ? ` · syncing ${st.currentTaskId}` : ''
+          }`
+        );
+        if (st.status !== 'running') {
+          if (st.status === 'error') {
+            setSyncError(st.error || 'Dataset download failed.');
+          } else if (st.failedTasks && st.failedTasks.length > 0) {
+            setSyncError(`${st.failedTasks.length} task(s) failed: ${st.failedTasks[0].taskId} (${st.failedTasks[0].error})`);
+          }
+          break;
+        }
+      }
+      await fetchStoreStatus();
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Failed downloading dataset tasks.');
+    } finally {
+      setDownloadingStore(false);
+      setSyncJobId(null);
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    if (!syncJobId) return;
+    await fetch(`/api/dataset/sync/cancel/${encodeURIComponent(syncJobId)}`, { method: 'POST' }).catch(() => {});
+  };
 
   const usableCount = tasks.filter((t) => t.status === 'usable').length;
   const issueCount = tasks.filter((t) => t.status === 'missing' || t.status === 'failed').length;
@@ -197,7 +310,7 @@ export function DevEvalLabView({
           {(
             [
               ['tasks', `29 Dev Tasks (${usableCount}/${tasks.length})`],
-              ['nim-test', 'Live 1-Artifact NIM Test'],
+              ['nim-test', 'Live Test & Batch Runner'],
               ['protocol', 'Protocol v1 Simulator'],
             ] as Array<[DevLabSubTab, string]>
           ).map(([id, label]) => (
@@ -235,16 +348,30 @@ export function DevEvalLabView({
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => onSelectSubTab('nim-test')}
-                  className="px-3.5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md transition-colors whitespace-nowrap"
+                  onClick={() => {
+                    setDefaultRunScope('single');
+                    onSelectSubTab('nim-test');
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
-                  Test Focus Task on NIM
+                  Test Focus Task
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDefaultRunScope('batch');
+                    onSelectSubTab('nim-test');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-amber-300 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Batch Run Stored Tasks</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleSyncGitHub}
                   disabled={syncing}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
                   <span>{syncing ? 'Syncing...' : 'Sync GitHub Catalog'}</span>
@@ -252,7 +379,7 @@ export function DevEvalLabView({
                 <button
                   type="button"
                   onClick={() => dirInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md transition-colors whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
                   <FolderUp className="w-3.5 h-3.5" />
                   <span>Import artifacts / runs</span>
@@ -267,6 +394,53 @@ export function DevEvalLabView({
                 />
               </div>
             </div>
+
+            <div className="mt-4 pt-4 border-t border-slate-800/80 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+              <div className="text-xs space-y-0.5">
+                <div className="font-semibold text-slate-100">
+                  Single Local Dataset Store (<span className="font-mono text-amber-300">{storeStatus?.dataDir || './data/ple_dataset'}</span>)
+                </div>
+                <div className="text-[11px] text-slate-400 font-mono tabular-nums">
+                  {cachedTaskIdSet.size} / {tasks.length} tasks stored locally
+                  <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                  {((storeStatus?.totalBytes || 0) / 1048576).toFixed(1)} MB cached
+                  <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
+                  {storeStatus?.runsCount ?? 0} saved run(s)
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadAllOnce()}
+                  disabled={downloadingStore || (!storeStatus?.hfConfigured && cachedTaskIdSet.size < tasks.length)}
+                  title={
+                    storeStatus?.hfConfigured
+                      ? 'Download all task inputs and verifier tests once into PLE_DATA_DIR'
+                      : 'Set HF_TOKEN in Secrets / .env to download uncached tasks'
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-50 text-emerald-300 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{downloadingStore ? 'Downloading Store...' : 'Store All 29 Tasks Once'}</span>
+                </button>
+                {downloadingStore && syncJobId && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelDownload()}
+                    className="px-2.5 py-1.5 text-xs font-medium bg-[#162032] border border-red-500/40 text-red-300 rounded-md whitespace-nowrap shrink-0"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {syncProgressText && (
+              <div className="mt-2 text-[11px] font-mono text-amber-300">{syncProgressText}</div>
+            )}
+            {syncError && (
+              <div className="mt-2 text-[11px] font-mono text-red-300">{syncError}</div>
+            )}
 
             <div className="mt-4 flex flex-col sm:flex-row sm:items-center gap-2 bg-[#0B111E] border border-slate-800/90 rounded-md px-3 py-2">
               <code className="text-xs font-mono text-amber-100/95 flex-1 overflow-x-auto whitespace-nowrap">
@@ -336,6 +510,7 @@ export function DevEvalLabView({
                   <tr className="border-b border-slate-800/90 text-slate-400 bg-[#0D1524]">
                     <th className="py-2.5 px-4 font-medium">Task ID</th>
                     <th className="py-2.5 px-3 font-medium">Domain</th>
+                    <th className="py-2.5 px-3 font-medium">Data</th>
                     <th className="py-2.5 px-3 font-medium">Status</th>
                     <th className="py-2.5 px-3 font-medium text-right">Score</th>
                     <th className="py-2.5 px-3 font-medium text-right">Tokens</th>
@@ -346,6 +521,7 @@ export function DevEvalLabView({
                 <tbody className="divide-y divide-slate-800/70">
                   {filteredTasks.map((t) => {
                     const isFocus = t.id === focusTaskId;
+                    const isCached = cachedTaskIdSet.has(t.id);
                     const statusColor =
                       t.status === 'usable'
                         ? 'text-emerald-400'
@@ -367,6 +543,9 @@ export function DevEvalLabView({
                           </div>
                         </td>
                         <td className="py-2 px-3 text-slate-300">{t.domain}</td>
+                        <td className={`py-2 px-3 font-mono text-[11px] ${isCached ? 'text-emerald-400' : 'text-slate-500'}`}>
+                          {isCached ? 'Local' : 'Remote'}
+                        </td>
                         <td className={`py-2 px-3 font-medium capitalize ${statusColor}`}>
                           {t.status}
                         </td>
@@ -423,6 +602,7 @@ export function DevEvalLabView({
                             type="button"
                             onClick={() => {
                               setFocusTaskId(t.id);
+                              setDefaultRunScope('single');
                               onSelectSubTab('nim-test');
                             }}
                             className="text-[11px] font-medium text-amber-400 hover:text-amber-300 underline underline-offset-2"
@@ -444,6 +624,8 @@ export function DevEvalLabView({
         <ArtifactTestView
           config={config}
           focusedTaskId={focusTaskId}
+          initialRunScope={defaultRunScope}
+          tasks={tasks}
           onRecordTaskResult={handleRecordNimResult}
         />
       )}

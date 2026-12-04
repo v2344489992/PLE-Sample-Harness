@@ -17,6 +17,8 @@ interface VmStatusResponse {
   git: { ok: boolean; output: string };
   pleSubmodulePresent: boolean;
   envMcpServers: Array<{ name: string; url: string }>;
+  dataDir?: string;
+  cachedTasksCount?: number;
 }
 
 interface RunbookViewProps {
@@ -219,6 +221,16 @@ export function RunbookView({
                 {vmStatus.envMcpServers[0]?.url || configuredEnabledMcps[0]?.url || 'http://127.0.0.1:8000/mcp/'}
               </div>
             </div>
+          </div>
+        )}
+        {vmStatus?.dataDir && (
+          <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-2 pt-1">
+            <span className="text-slate-300 font-medium">Single Dataset Store:</span>
+            <span className="font-mono text-amber-300">{vmStatus.dataDir}</span>
+            <span className="text-slate-600" aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums text-emerald-400">
+              {vmStatus.cachedTasksCount ?? 0} task(s) stored locally
+            </span>
           </div>
         )}
       </div>

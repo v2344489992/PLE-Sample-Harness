@@ -3130,6 +3130,7 @@ import websockets
 WORKDIR = Path(os.environ.get("PLE_WORKDIR", "./workdir")).resolve()
 WORKDIR.mkdir(parents=True, exist_ok=True)
 PORT = int(os.environ.get("PORT", "8765"))
+PLE_DATA_DIR = Path(os.environ.get("PLE_DATA_DIR", "./data/ple_dataset")).resolve()
 
 
 def load_mcp_servers() -> list[dict]:
@@ -3160,6 +3161,25 @@ def mcp_url_allowed(url: str, servers: list[dict]) -> bool:
     return False
 
 
+def stage_local_task(task_id: str) -> tuple[str, str]:
+    import shutil
+
+    safe_id = task_id.strip().replace("/", "_")
+    task_dir = (PLE_DATA_DIR / "tasks" / safe_id).resolve()
+    instr_path = task_dir / "instruction.md"
+    if not instr_path.is_file():
+        raise FileNotFoundError(f"Task '{safe_id}' not found in single store {PLE_DATA_DIR / 'tasks'}")
+    env_dir = task_dir / "environment"
+    if env_dir.is_dir():
+        for item in env_dir.rglob("*"):
+            if item.is_file():
+                rel = item.relative_to(env_dir)
+                dest = WORKDIR / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, dest)
+    return safe_id, instr_path.read_text(encoding="utf-8").strip()
+
+
 async def run_mock_task() -> None:
     mcp_servers = load_mcp_servers()
     uri = f"ws://127.0.0.1:{PORT}"
@@ -3173,17 +3193,22 @@ async def run_mock_task() -> None:
     if ws is None:
         raise RuntimeError(f"serve.py did not bind to 0.0.0.0:{PORT} in time")
 
-    default_instr = os.environ.get(
-        "PLE_INSTRUCTION",
-        "Inspect workdir, compute 2+2 in Python, and write result.txt."
-        + (" Call available MCP tools if helpful." if mcp_servers else ""),
-    )
+    task_id = os.environ.get("PLE_TASK_ID", "").strip()
+    if task_id:
+        session_name, default_instr = stage_local_task(task_id)
+    else:
+        session_name = "local-mock-test"
+        default_instr = os.environ.get(
+            "PLE_INSTRUCTION",
+            "Inspect workdir, compute 2+2 in Python, and write result.txt."
+            + (" Call available MCP tools if helpful." if mcp_servers else ""),
+        )
 
     async with ws:
         await ws.send(json.dumps({
             "type": "task",
             "protocol": 1,
-            "session": "local-mock-test",
+            "session": session_name,
             "instruction": default_instr,
             "workdir": str(WORKDIR),
             "limits": {
@@ -3552,6 +3577,10 @@ if [ ! -f ".env" ] && [ -f ".env.example" ]; then
   cp .env.example .env
   echo "==> Created .env from .env.example (edit .env to add NVIDIA_API_KEY / HF_TOKEN if needed)."
 fi
+
+echo "==> Preparing single local dataset store..."
+export PLE_DATA_DIR="\${PLE_DATA_DIR:-./data/ple_dataset}"
+mkdir -p "$PLE_DATA_DIR/tasks" "$PLE_DATA_DIR/runs"
 
 echo "==> Installing Workbench Node dependencies..."
 npm install

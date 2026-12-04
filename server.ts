@@ -1115,6 +1115,410 @@ async function streamSingleHfTask(
   };
 }
 
+const DEFAULT_DATASET_DIR = path.resolve(process.cwd(), 'data', 'ple_dataset');
+
+function getDatasetRootDir(): string {
+  const configured = (process.env.PLE_DATA_DIR || '').trim();
+  if (!configured) return DEFAULT_DATASET_DIR;
+  return path.resolve(process.cwd(), configured);
+}
+
+function assertValidTaskId(taskId: string): string {
+  const cleaned = String(taskId || '').trim();
+  if (!cleaned || !/^[a-zA-Z0-9._-]+$/.test(cleaned) || cleaned === '.' || cleaned === '..') {
+    throw new Error(`Invalid task ID format: ${taskId}`);
+  }
+  return cleaned;
+}
+
+function getLocalTaskDir(taskId: string): string {
+  const safeId = assertValidTaskId(taskId);
+  const tasksRoot = path.join(getDatasetRootDir(), 'tasks');
+  return resolveConfinedPath(tasksRoot, safeId);
+}
+
+function getLocalRunDir(taskId: string): string {
+  const safeId = assertValidTaskId(taskId);
+  const runsRoot = path.join(getDatasetRootDir(), 'runs');
+  return resolveConfinedPath(runsRoot, safeId);
+}
+
+function hasTaskInLocalStore(taskId: string): boolean {
+  try {
+    const taskDir = getLocalTaskDir(taskId);
+    return (
+      fs.existsSync(path.join(taskDir, '.store_meta.json')) &&
+      fs.existsSync(path.join(taskDir, 'instruction.md'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasLocalTestsForTask(taskId: string): boolean {
+  try {
+    const testsDir = path.join(getLocalTaskDir(taskId), 'tests');
+    return fs.existsSync(testsDir) && fs.readdirSync(testsDir).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function walkDirFiles(
+  baseDir: string,
+  curDir: string = baseDir,
+  out: Array<{ relPath: string; size: number; fullPath: string }> = []
+): Array<{ relPath: string; size: number; fullPath: string }> {
+  if (!fs.existsSync(curDir)) return out;
+  for (const entry of fs.readdirSync(curDir, { withFileTypes: true })) {
+    const full = path.join(curDir, entry.name);
+    if (entry.isSymbolicLink()) continue;
+    if (entry.isDirectory()) {
+      walkDirFiles(baseDir, full, out);
+    } else if (entry.isFile()) {
+      const relPath = path.relative(baseDir, full).replace(/\\/g, '/');
+      out.push({
+        relPath,
+        size: fs.statSync(full).size,
+        fullPath: full,
+      });
+    }
+  }
+  return out;
+}
+
+function loadTaskFromLocalStore(
+  taskId: string,
+  downloadFiles: boolean = true
+): (StreamedHfTask & { source: 'local-store' }) | null {
+  if (!hasTaskInLocalStore(taskId)) return null;
+  const taskDir = getLocalTaskDir(taskId);
+  const instruction = fs.readFileSync(path.join(taskDir, 'instruction.md'), 'utf8').trim();
+  const tomlPath = path.join(taskDir, 'task.toml');
+  const taskToml = fs.existsSync(tomlPath) ? fs.readFileSync(tomlPath, 'utf8').trim() : '';
+
+  let skippedFiles: Array<{ path: string; reason: string }> = [];
+  const metaPath = path.join(taskDir, '.store_meta.json');
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        skippedFiles?: Array<{ path: string; reason: string }>;
+      };
+      if (Array.isArray(meta.skippedFiles)) skippedFiles = meta.skippedFiles;
+    } catch {
+      // ignore malformed meta skippedFiles
+    }
+  }
+
+  const envDir = path.join(taskDir, 'environment');
+  const envFiles = walkDirFiles(envDir);
+  const workspaceFiles: Array<{ relPath: string; size: number; buffer: Buffer }> = [];
+  for (const f of envFiles) {
+    if (
+      f.relPath === 'Dockerfile' ||
+      f.relPath.startsWith('tools/mcp_servers/') ||
+      f.relPath.startsWith('tools/helpers/') ||
+      f.relPath.startsWith('tools/runner/')
+    ) {
+      continue;
+    }
+    workspaceFiles.push({
+      relPath: f.relPath,
+      size: f.size,
+      buffer: downloadFiles ? fs.readFileSync(f.fullPath) : Buffer.alloc(0),
+    });
+  }
+
+  const testsDir = path.join(taskDir, 'tests');
+  const testEntries: HfTestEntry[] = walkDirFiles(testsDir).map((f) => ({
+    repoPath: `local://${f.relPath}`,
+    relPath: f.relPath,
+    size: f.size,
+  }));
+
+  return {
+    taskId,
+    instruction,
+    taskToml,
+    workspaceFiles,
+    skippedFiles,
+    testEntries,
+    source: 'local-store',
+  };
+}
+
+async function loadTaskForExecution(
+  taskId: string,
+  hfToken: string,
+  downloadFiles: boolean = true
+): Promise<StreamedHfTask & { source: 'local-store' | 'huggingface' }> {
+  const cached = loadTaskFromLocalStore(taskId, downloadFiles);
+  if (cached) return cached;
+  if (!hfToken) {
+    throw new Error(
+      `Task "${taskId}" is not stored in local dataset directory (${getDatasetRootDir()}) and HF_TOKEN is not set.`
+    );
+  }
+  const streamed = await streamSingleHfTask(taskId, hfToken, downloadFiles);
+  return { ...streamed, source: 'huggingface' };
+}
+
+async function syncSingleTaskToLocalStore(
+  taskId: string,
+  hfToken: string,
+  forceRefresh: boolean = false
+): Promise<{
+  status: 'cached' | 'synced';
+  taskId: string;
+  fileCount: number;
+  testCount: number;
+  totalBytes: number;
+}> {
+  const safeId = assertValidTaskId(taskId);
+  if (!forceRefresh && hasTaskInLocalStore(safeId)) {
+    const existing = loadTaskFromLocalStore(safeId, false);
+    const totalBytes =
+      (existing?.workspaceFiles.reduce((acc, f) => acc + f.size, 0) || 0) +
+      (existing?.testEntries.reduce((acc, t) => acc + t.size, 0) || 0);
+    return {
+      status: 'cached',
+      taskId: safeId,
+      fileCount: existing?.workspaceFiles.length || 0,
+      testCount: existing?.testEntries.length || 0,
+      totalBytes,
+    };
+  }
+
+  if (!hfToken) {
+    throw new Error('HF_TOKEN is required to download tasks into the local dataset store.');
+  }
+
+  const streamed = await streamSingleHfTask(safeId, hfToken, true);
+  if (!streamed.instruction) {
+    throw new Error(`Dataset task "${safeId}" has no instruction.md in ${HF_DATASET_REPO}.`);
+  }
+
+  const rootDir = getDatasetRootDir();
+  const stagingRoot = path.join(rootDir, '.staging');
+  fs.mkdirSync(stagingRoot, { recursive: true });
+  const stageDir = fs.mkdtempSync(path.join(stagingRoot, `${safeId}-`));
+
+  try {
+    fs.writeFileSync(path.join(stageDir, 'instruction.md'), streamed.instruction, 'utf8');
+    if (streamed.taskToml) {
+      fs.writeFileSync(path.join(stageDir, 'task.toml'), streamed.taskToml, 'utf8');
+    }
+
+    const envStage = path.join(stageDir, 'environment');
+    fs.mkdirSync(envStage, { recursive: true });
+    let totalBytes = Buffer.byteLength(streamed.instruction, 'utf8') + Buffer.byteLength(streamed.taskToml || '', 'utf8');
+    for (const wf of streamed.workspaceFiles) {
+      const dest = resolveConfinedPath(envStage, wf.relPath);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, wf.buffer);
+      totalBytes += wf.buffer.byteLength;
+    }
+
+    const testsStage = path.join(stageDir, 'tests');
+    fs.mkdirSync(testsStage, { recursive: true });
+    let testDownloaded = 0;
+    const toFetchTests = streamed.testEntries.filter((t) => {
+      if (t.size > 25 * 1024 * 1024) return false;
+      if (testDownloaded + t.size > 35 * 1024 * 1024) return false;
+      testDownloaded += t.size;
+      return true;
+    });
+    const BATCH = 6;
+    let savedTests = 0;
+    for (let i = 0; i < toFetchTests.length; i += BATCH) {
+      const slice = toFetchTests.slice(i, i + BATCH);
+      const buffers = await Promise.all(
+        slice.map((item) => fetchHfFileBuffer(item.repoPath, hfToken).catch(() => null))
+      );
+      slice.forEach((item, idx) => {
+        const buf = buffers[idx];
+        if (!buf) return;
+        const dest = resolveConfinedPath(testsStage, item.relPath);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, buf);
+        totalBytes += buf.byteLength;
+        savedTests++;
+      });
+    }
+
+    const meta = {
+      taskId: safeId,
+      repo: HF_DATASET_REPO,
+      syncedAt: new Date().toISOString(),
+      fileCount: streamed.workspaceFiles.length,
+      testCount: savedTests,
+      totalBytes,
+      skippedFiles: streamed.skippedFiles,
+    };
+    fs.writeFileSync(path.join(stageDir, '.store_meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+
+    const destDir = getLocalTaskDir(safeId);
+    fs.mkdirSync(path.dirname(destDir), { recursive: true });
+    if (fs.existsSync(destDir)) {
+      fs.rmSync(destDir, { recursive: true, force: true });
+    }
+    fs.renameSync(stageDir, destDir);
+
+    return {
+      status: 'synced',
+      taskId: safeId,
+      fileCount: streamed.workspaceFiles.length,
+      testCount: savedTests,
+      totalBytes,
+    };
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function saveTaskRunOutput(params: {
+  taskId: string;
+  model: string;
+  durationMs: number;
+  usage: { input_tokens: number; output_tokens: number };
+  finalMessage: string;
+  grading: TaskGradingOutcome;
+  usable: boolean;
+  failureCategory: string;
+  failureReason: string;
+  manifestPreview: Record<string, unknown>;
+  files: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }>;
+  workdir?: string;
+}): void {
+  try {
+    const runDir = getLocalRunDir(params.taskId);
+    fs.mkdirSync(runDir, { recursive: true });
+
+    for (const f of params.files) {
+      const dest = resolveConfinedPath(runDir, f.path);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      if (params.workdir) {
+        try {
+          const src = resolveConfinedPath(params.workdir, f.path);
+          if (fs.existsSync(src) && fs.statSync(src).isFile()) {
+            fs.copyFileSync(src, dest);
+            continue;
+          }
+        } catch {
+          // fall back to text buffer
+        }
+      }
+      fs.writeFileSync(dest, f.content, 'utf8');
+    }
+
+    fs.writeFileSync(path.join(runDir, 'final_message.md'), params.finalMessage || '', 'utf8');
+    fs.writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify(params.manifestPreview, null, 2), 'utf8');
+    fs.writeFileSync(
+      path.join(runDir, 'result.json'),
+      JSON.stringify(
+        {
+          taskId: params.taskId,
+          model: params.model,
+          durationMs: params.durationMs,
+          usage: params.usage,
+          usable: params.usable,
+          score: params.grading.score,
+          gradingStatus: params.grading.status,
+          gradingDetail: params.grading.detail,
+          failureCategory: params.failureCategory,
+          failureReason: params.failureReason,
+          completedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+  } catch {
+    // Non-fatal persistence safeguard
+  }
+}
+
+function getDatasetStoreStatus() {
+  const rootDir = getDatasetRootDir();
+  const tasksDir = path.join(rootDir, 'tasks');
+  const runsDir = path.join(rootDir, 'runs');
+
+  const cachedTasks: Array<{
+    taskId: string;
+    syncedAt: string;
+    fileCount: number;
+    testCount: number;
+    totalBytes: number;
+    hasRun: boolean;
+    lastUsable: boolean | null;
+    lastScore: number | null;
+    lastGradingStatus: string | null;
+    lastModel: string | null;
+    lastRunAt: string | null;
+  }> = [];
+
+  let totalBytes = 0;
+  if (fs.existsSync(tasksDir)) {
+    for (const entry of fs.readdirSync(tasksDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const taskId = entry.name;
+      if (!hasTaskInLocalStore(taskId)) continue;
+      const metaPath = path.join(tasksDir, taskId, '.store_meta.json');
+      let meta: {
+        syncedAt?: string;
+        fileCount?: number;
+        testCount?: number;
+        totalBytes?: number;
+      } = {};
+      try {
+        meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      } catch {
+        // ignore
+      }
+      const runResultPath = path.join(runsDir, taskId, 'result.json');
+      let runInfo: {
+        usable?: boolean;
+        score?: number | null;
+        gradingStatus?: string;
+        model?: string;
+        completedAt?: string;
+      } | null = null;
+      if (fs.existsSync(runResultPath)) {
+        try {
+          runInfo = JSON.parse(fs.readFileSync(runResultPath, 'utf8'));
+        } catch {
+          runInfo = null;
+        }
+      }
+      const bytes = Number(meta.totalBytes || 0);
+      totalBytes += bytes;
+      cachedTasks.push({
+        taskId,
+        syncedAt: meta.syncedAt || '',
+        fileCount: Number(meta.fileCount || 0),
+        testCount: Number(meta.testCount || 0),
+        totalBytes: bytes,
+        hasRun: Boolean(runInfo),
+        lastUsable: runInfo ? Boolean(runInfo.usable) : null,
+        lastScore: runInfo && typeof runInfo.score === 'number' ? runInfo.score : null,
+        lastGradingStatus: runInfo?.gradingStatus || null,
+        lastModel: runInfo?.model || null,
+        lastRunAt: runInfo?.completedAt || null,
+      });
+    }
+  }
+  cachedTasks.sort((a, b) => a.taskId.localeCompare(b.taskId));
+  return {
+    dataDir: rootDir,
+    tasksCount: cachedTasks.length,
+    runsCount: cachedTasks.filter((t) => t.hasRun).length,
+    totalBytes,
+    cachedTasks,
+  };
+}
+
 interface TaskCriterionResult {
   id?: string;
   description: string;
@@ -1300,32 +1704,51 @@ async function gradeTaskDeliverables(params: {
       fs.writeFileSync(path.join(verifierAppDir, 'final_message.md'), finalMessage || '', 'utf8');
     }
 
-    let downloadedBytes = 0;
-    const toDownload = testEntries.filter((e) => {
-      if (e.size > 25 * 1024 * 1024) return false;
-      if (downloadedBytes + e.size > 35 * 1024 * 1024) return false;
-      downloadedBytes += e.size;
-      return true;
-    });
+    const localTestsDir = path.join(getLocalTaskDir(taskId), 'tests');
+    const localTestFiles = fs.existsSync(localTestsDir) ? walkDirFiles(localTestsDir) : [];
 
-    const BATCH = 6;
-    for (let i = 0; i < toDownload.length; i += BATCH) {
-      const slice = toDownload.slice(i, i + BATCH);
-      const buffers = await Promise.all(
-        slice.map((item) => fetchHfFileBuffer(item.repoPath, hfToken).catch(() => null))
-      );
-      slice.forEach((item, idx) => {
-        const buf = buffers[idx];
-        if (!buf) return;
+    if (localTestFiles.length > 0) {
+      for (const item of localTestFiles) {
+        if (item.size > 25 * 1024 * 1024) continue;
         const dest = resolveConfinedPath(verifierTestsDir, item.relPath);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         if (item.relPath.endsWith('.py')) {
-          const text = buf.toString('utf8').replace(/os\.kill\(\s*-1\s*,\s*signal\.SIGKILL\s*\)/g, 'pass');
+          const text = fs
+            .readFileSync(item.fullPath, 'utf8')
+            .replace(/os\.kill\(\s*-1\s*,\s*signal\.SIGKILL\s*\)/g, 'pass');
           fs.writeFileSync(dest, text, 'utf8');
         } else {
-          fs.writeFileSync(dest, buf);
+          fs.copyFileSync(item.fullPath, dest);
         }
+      }
+    } else {
+      let downloadedBytes = 0;
+      const toDownload = testEntries.filter((e) => {
+        if (e.size > 25 * 1024 * 1024) return false;
+        if (downloadedBytes + e.size > 35 * 1024 * 1024) return false;
+        downloadedBytes += e.size;
+        return true;
       });
+
+      const BATCH = 6;
+      for (let i = 0; i < toDownload.length; i += BATCH) {
+        const slice = toDownload.slice(i, i + BATCH);
+        const buffers = await Promise.all(
+          slice.map((item) => fetchHfFileBuffer(item.repoPath, hfToken).catch(() => null))
+        );
+        slice.forEach((item, idx) => {
+          const buf = buffers[idx];
+          if (!buf) return;
+          const dest = resolveConfinedPath(verifierTestsDir, item.relPath);
+          fs.mkdirSync(path.dirname(dest), { recursive: true });
+          if (item.relPath.endsWith('.py')) {
+            const text = buf.toString('utf8').replace(/os\.kill\(\s*-1\s*,\s*signal\.SIGKILL\s*\)/g, 'pass');
+            fs.writeFileSync(dest, text, 'utf8');
+          } else {
+            fs.writeFileSync(dest, buf);
+          }
+        });
+      }
     }
 
     const wheelPaths: string[] = [];
@@ -2303,30 +2726,195 @@ async function runApp() {
 
   app.get('/api/hf/task/:taskId', async (req: Request, res: Response) => {
     const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
-    if (!hfToken) {
+    let taskId = '';
+    try {
+      taskId = assertValidTaskId(String(req.params.taskId || ''));
+    } catch (err) {
       res.status(400).json({
-        error: 'HF_TOKEN is not configured in server environment. Add HF_TOKEN in AI Studio Settings -> Secrets.',
+        error: err instanceof Error ? err.message : 'Invalid taskId format.',
+      });
+      return;
+    }
+    const cached = hasTaskInLocalStore(taskId);
+    if (!hfToken && !cached) {
+      res.status(400).json({
+        error: 'HF_TOKEN is not configured and task is not cached locally in PLE_DATA_DIR.',
       });
       return;
     }
 
-    const taskId = String(req.params.taskId || '').trim();
     try {
-      const streamed = await streamSingleHfTask(taskId, hfToken, false);
+      const loaded = await loadTaskForExecution(taskId, hfToken, false);
       res.json({
         ok: true,
+        source: loaded.source,
         repo: HF_DATASET_REPO,
-        taskId: streamed.taskId,
-        instruction: streamed.instruction,
-        taskToml: streamed.taskToml,
-        files: streamed.workspaceFiles.map((f) => ({ path: f.relPath, size: f.size })),
-        skippedFiles: streamed.skippedFiles,
+        taskId: loaded.taskId,
+        instruction: loaded.instruction,
+        taskToml: loaded.taskToml,
+        files: loaded.workspaceFiles.map((f) => ({ path: f.relPath, size: f.size })),
+        skippedFiles: loaded.skippedFiles,
       });
     } catch (err) {
       res.status(502).json({
-        error: err instanceof Error ? err.message : 'Failed streaming task from Hugging Face.',
+        error: err instanceof Error ? err.message : 'Failed loading task.',
       });
     }
+  });
+
+  interface DatasetSyncJob {
+    id: string;
+    status: 'running' | 'done' | 'error' | 'cancelled';
+    cancelled: boolean;
+    totalTasks: number;
+    completedCount: number;
+    syncedCount: number;
+    skippedCachedCount: number;
+    bytesDownloaded: number;
+    currentTaskId: string | null;
+    failedTasks: Array<{ taskId: string; error: string }>;
+    error?: string;
+    createdAt: number;
+  }
+
+  const datasetSyncJobs = new Map<string, DatasetSyncJob>();
+
+  app.get('/api/dataset/status', (_req: Request, res: Response) => {
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    const nimKey = process.env.NVIDIA_API_KEY?.trim() || '';
+    const store = getDatasetStoreStatus();
+    res.json({
+      ok: true,
+      hfConfigured: hfToken.length > 0,
+      nimConfigured: nimKey.length > 0,
+      repo: HF_DATASET_REPO,
+      ...store,
+    });
+  });
+
+  app.post('/api/dataset/sync/start', async (req: Request, res: Response) => {
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    const body = req.body as Record<string, unknown>;
+    const forceRefresh = Boolean(body.forceRefresh);
+    const discoverFromRepo = Boolean(body.discoverFromRepo);
+
+    let taskIds: string[] = Array.isArray(body.taskIds)
+      ? body.taskIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id) => /^[a-zA-Z0-9._-]+$/.test(id))
+      : [];
+
+    if (discoverFromRepo && hfToken) {
+      try {
+        const treeUrl = `https://huggingface.co/api/datasets/${HF_DATASET_REPO}/tree/main/tasks?recursive=false`;
+        const resp = await fetch(treeUrl, {
+          headers: { Authorization: `Bearer ${hfToken}`, 'User-Agent': 'ple-submission-workbench' },
+          signal: AbortSignal.timeout(15000),
+        });
+        if (resp.ok) {
+          const items = (await resp.json()) as Array<{ type?: string; path?: string }>;
+          const discovered = items
+            .filter((it) => it.type === 'directory' && typeof it.path === 'string' && it.path.startsWith('tasks/'))
+            .map((it) => it.path!.slice('tasks/'.length).trim())
+            .filter((id) => /^[a-zA-Z0-9._-]+$/.test(id));
+          if (discovered.length > 0) taskIds = discovered;
+        }
+      } catch {
+        // fall back to supplied taskIds
+      }
+    }
+
+    taskIds = Array.from(new Set(taskIds));
+    if (taskIds.length === 0) {
+      res.status(400).json({ error: 'Provide at least one valid taskId in taskIds[] to sync.' });
+      return;
+    }
+
+    const needsDownload = taskIds.some((id) => forceRefresh || !hasTaskInLocalStore(id));
+    if (needsDownload && !hfToken) {
+      res.status(400).json({
+        error: 'HF_TOKEN is not set in server environment. Add HF_TOKEN in Settings -> Secrets to download dataset tasks.',
+      });
+      return;
+    }
+
+    const job: DatasetSyncJob = {
+      id: crypto.randomUUID(),
+      status: 'running',
+      cancelled: false,
+      totalTasks: taskIds.length,
+      completedCount: 0,
+      syncedCount: 0,
+      skippedCachedCount: 0,
+      bytesDownloaded: 0,
+      currentTaskId: taskIds[0] || null,
+      failedTasks: [],
+      createdAt: Date.now(),
+    };
+    datasetSyncJobs.set(job.id, job);
+
+    void (async () => {
+      try {
+        for (const tid of taskIds) {
+          if (job.cancelled) {
+            job.status = 'cancelled';
+            job.currentTaskId = null;
+            return;
+          }
+          job.currentTaskId = tid;
+          try {
+            const outcome = await syncSingleTaskToLocalStore(tid, hfToken, forceRefresh);
+            if (outcome.status === 'cached') {
+              job.skippedCachedCount++;
+            } else {
+              job.syncedCount++;
+              job.bytesDownloaded += outcome.totalBytes;
+            }
+          } catch (err) {
+            job.failedTasks.push({
+              taskId: tid,
+              error: err instanceof Error ? err.message : 'Sync failed',
+            });
+          }
+          job.completedCount++;
+        }
+        job.currentTaskId = null;
+        job.status = job.cancelled ? 'cancelled' : 'done';
+      } catch (err) {
+        job.currentTaskId = null;
+        job.status = 'error';
+        job.error = err instanceof Error ? err.message : 'Dataset sync failed.';
+      }
+    })();
+
+    res.status(202).json({
+      ok: true,
+      jobId: job.id,
+      totalTasks: job.totalTasks,
+      dataDir: getDatasetRootDir(),
+    });
+  });
+
+  app.get('/api/dataset/sync/status/:jobId', (req: Request, res: Response) => {
+    const job = datasetSyncJobs.get(String(req.params.jobId || '').trim());
+    if (!job) {
+      res.status(404).json({ error: 'Dataset sync job not found.' });
+      return;
+    }
+    res.json({
+      ok: job.status !== 'error',
+      ...job,
+    });
+  });
+
+  app.post('/api/dataset/sync/cancel/:jobId', (req: Request, res: Response) => {
+    const job = datasetSyncJobs.get(String(req.params.jobId || '').trim());
+    if (!job) {
+      res.status(404).json({ error: 'Dataset sync job not found.' });
+      return;
+    }
+    job.cancelled = true;
+    res.json({ ok: true, jobId: job.id, cancelled: true });
   });
 
   app.get('/api/nim/status', (_req: Request, res: Response) => {
@@ -2364,6 +2952,7 @@ async function runApp() {
 
     const plePresent = fs.existsSync(path.resolve(process.cwd(), 'ple', 'eval'));
     const envMcps = parseEnvMcpServers();
+    const storeSummary = getDatasetStoreStatus();
 
     res.json({
       ok: true,
@@ -2379,6 +2968,8 @@ async function runApp() {
       git: gitRes,
       pleSubmodulePresent: plePresent,
       envMcpServers: envMcps,
+      dataDir: storeSummary.dataDir,
+      cachedTasksCount: storeSummary.tasksCount,
     });
   });
 
@@ -2490,8 +3081,9 @@ async function runApp() {
             workspaceFiles: [] as Array<{ relPath: string; size: number; buffer: Buffer }>,
             skippedFiles: [] as Array<{ path: string; reason: string }>,
             testEntries: [] as HfTestEntry[],
+            source: 'standalone' as const,
           }
-        : await streamSingleHfTask(taskId, hfToken);
+        : await loadTaskForExecution(taskId, hfToken, true);
       const streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
         (s) => s.reason !== 'excluded-grader-or-docker' && s.reason !== 'excluded-docker-mcp-runtime'
       );
@@ -2521,6 +3113,8 @@ async function runApp() {
       }
       const streamedSummaryNote = standalone
         ? ' (standalone custom prompt workdir)'
+        : streamed.source === 'local-store'
+        ? ` (loaded ${streamed.workspaceFiles.length} workspace file(s) from local store ${getDatasetRootDir()})`
         : ` (streamed ${streamed.workspaceFiles.length} workspace file(s) from ${HF_DATASET_REPO})`;
 
       const initialSnapshots = snapshotDirectory(tempWorkdir);
@@ -3585,13 +4179,42 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         .digest('hex')
         .slice(0, 16);
 
+      const manifestPreview = {
+        task_id: taskId,
+        model_api: `openai-compatible/${activeModelName}`,
+        harness_sha256_prefix: harnessHash,
+        usable,
+        score: grading.score,
+        grading_status: grading.status,
+        generated_at: new Date().toISOString(),
+      };
+      const durationMs = Date.now() - startedAt;
+
+      saveTaskRunOutput({
+        taskId,
+        model: activeModelName,
+        durationMs,
+        usage: {
+          input_tokens: totalInputTokens,
+          output_tokens: totalOutputTokens,
+        },
+        finalMessage,
+        grading,
+        usable,
+        failureCategory: classification.failureCategory,
+        failureReason: classification.failureReason,
+        manifestPreview,
+        files: producedFiles,
+        workdir: tempWorkdir,
+      });
+
       job.status = 'done';
       job.httpStatus = 200;
       job.result = {
         ok: true,
         taskId,
         model: activeModelName,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         usage: {
           input_tokens: totalInputTokens,
           output_tokens: totalOutputTokens,
@@ -3605,15 +4228,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
           available: Boolean(templateFinalMessage),
           finalMessage: templateFinalMessage || '',
         },
-        manifestPreview: {
-          task_id: taskId,
-          model_api: `openai-compatible/${activeModelName}`,
-          harness_sha256_prefix: harnessHash,
-          usable,
-          score: grading.score,
-          grading_status: grading.status,
-          generated_at: new Date().toISOString(),
-        },
+        manifestPreview,
         files: producedFiles,
         trace,
       };
@@ -3638,22 +4253,23 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
 
     const body = req.body as Record<string, unknown>;
     const standalone = Boolean(body.standalone) || body.taskId === 'custom-prompt';
+    const rawTaskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : '';
+    const taskId = rawTaskId || (standalone ? 'custom-prompt' : '');
+    if (!taskId) {
+      res.status(400).json({ error: 'taskId is required to load a task from local store or Hugging Face.' });
+      return null;
+    }
+
     const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
-    if (!standalone && !hfToken) {
+    if (!standalone && !hfToken && !hasTaskInLocalStore(taskId)) {
       res.status(400).json({
-        error: 'HF_TOKEN is not configured in server environment. Add HF_TOKEN in Settings -> Secrets to stream dataset tasks.',
+        error: `Task "${taskId}" is not stored in local dataset store (${getDatasetRootDir()}) and HF_TOKEN is unset.`,
       });
       return null;
     }
 
     const rawModel = typeof body.modelId === 'string' ? body.modelId.trim() : '';
     const modelName = rawModel.replace(/^(openai-compatible|google-cloud)\//, '') || 'nvidia/nemotron-3-ultra-550b-a55b';
-    const rawTaskId = typeof body.taskId === 'string' && body.taskId.trim() ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : '';
-    const taskId = rawTaskId || (standalone ? 'custom-prompt' : '');
-    if (!taskId) {
-      res.status(400).json({ error: 'taskId is required to stream a task from the Hugging Face dataset.' });
-      return null;
-    }
 
     const starterSpec = typeof body.starterSpec === 'string' && body.starterSpec.trim().length > 0 ? body.starterSpec.trim() : '';
     const systemPrompt =
@@ -3763,6 +4379,225 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
     res.json(job.result);
   });
 
+  interface NimBatchResultEntry {
+    taskId: string;
+    status: 'done' | 'error';
+    usable: boolean;
+    score: number | null;
+    gradingStatus: 'graded' | 'provisional' | 'docker-required' | 'ungraded';
+    gradingDetail: string;
+    tokensUsed: number;
+    runtimeSec: number;
+    deliverableCount: number;
+    finalMessage: string;
+    failureCategory: string;
+    failureReason: string;
+    error?: string;
+  }
+
+  interface NimBatchJob {
+    id: string;
+    status: 'running' | 'done' | 'cancelled' | 'error';
+    cancelled: boolean;
+    model: string;
+    totalTasks: number;
+    completedCount: number;
+    currentTaskId: string | null;
+    currentTaskTurns: number;
+    currentTaskMaxTurns: number;
+    currentTaskMessage?: string;
+    results: NimBatchResultEntry[];
+    error?: string;
+    createdAt: number;
+  }
+
+  const nimBatchJobs = new Map<string, NimBatchJob>();
+
+  app.post('/api/nim/batch-inference/start', (req: Request, res: Response) => {
+    const apiKey = process.env.NVIDIA_API_KEY?.trim();
+    if (!apiKey) {
+      res.status(400).json({ error: 'NVIDIA_API_KEY is not configured in server environment.' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const rawList = Array.isArray(body.taskIds)
+      ? body.taskIds
+          .map((id) => (typeof id === 'string' ? id.trim() : ''))
+          .filter((id) => /^[a-zA-Z0-9._-]+$/.test(id))
+      : [];
+    const taskIds = Array.from(new Set(rawList));
+    if (taskIds.length === 0) {
+      res.status(400).json({ error: 'Provide at least one taskId in taskIds[] for batch inference.' });
+      return;
+    }
+
+    const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
+    const uncachedMissingToken = taskIds.filter((id) => !hasTaskInLocalStore(id) && !hfToken);
+    if (uncachedMissingToken.length > 0) {
+      res.status(400).json({
+        error: `${uncachedMissingToken.length} selected task(s) are not in local dataset store and HF_TOKEN is unset (first missing: ${uncachedMissingToken[0]}).`,
+      });
+      return;
+    }
+
+    const rawModel = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+    const modelName = rawModel.replace(/^(openai-compatible|google-cloud)\//, '') || 'nvidia/nemotron-3-ultra-550b-a55b';
+    const systemPrompt =
+      typeof body.systemPrompt === 'string' && body.systemPrompt.trim().length > 0
+        ? body.systemPrompt.trim()
+        : 'You are a physical engineering agent. Inspect workdir, run Python calculations, write exact deliverable files, and summarize deliverables concisely.';
+    const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 8192, 512), 16384);
+    const maxTurns = Math.min(Math.max(Math.round(Number(body.maxTurns) || DEFAULT_MAX_TURNS), 1), 120);
+    const fallbackOnOverload = body.fallbackOnOverload !== false;
+    const requestedMcps = normalizeMcpServerInputs(body.mcpServers);
+    const mcpServers = requestedMcps.length > 0 ? requestedMcps : parseEnvMcpServers();
+
+    const batchJob: NimBatchJob = {
+      id: crypto.randomUUID(),
+      status: 'running',
+      cancelled: false,
+      model: modelName,
+      totalTasks: taskIds.length,
+      completedCount: 0,
+      currentTaskId: taskIds[0] || null,
+      currentTaskTurns: 0,
+      currentTaskMaxTurns: maxTurns,
+      results: [],
+      createdAt: Date.now(),
+    };
+    nimBatchJobs.set(batchJob.id, batchJob);
+
+    void (async () => {
+      try {
+        for (const tid of taskIds) {
+          if (batchJob.cancelled) {
+            batchJob.status = 'cancelled';
+            batchJob.currentTaskId = null;
+            return;
+          }
+          batchJob.currentTaskId = tid;
+          batchJob.currentTaskTurns = 0;
+          batchJob.currentTaskMessage = 'Loading task from store...';
+
+          const childJob: NimTestJob = {
+            id: crypto.randomUUID(),
+            status: 'running',
+            httpStatus: 202,
+            turnsUsed: 0,
+            maxTurns,
+            tokensUsed: 0,
+            trace: [],
+            createdAt: Date.now(),
+          };
+          const syncTicker = setInterval(() => {
+            batchJob.currentTaskTurns = childJob.turnsUsed;
+            batchJob.currentTaskMessage = childJob.statusMessage || `Turn ${childJob.turnsUsed}/${childJob.maxTurns}`;
+          }, 500);
+
+          try {
+            await executeNimArtifactJob(childJob, {
+              apiKey,
+              hfToken,
+              modelName,
+              taskId: tid,
+              starterSpec: '',
+              systemPrompt,
+              customInstruction: '',
+              maxTokens,
+              fallbackOnOverload,
+              standalone: false,
+              mcpServers,
+            });
+          } finally {
+            clearInterval(syncTicker);
+          }
+
+          if (childJob.status === 'done' && childJob.result) {
+            const r = childJob.result as {
+              durationMs?: number;
+              usage?: { input_tokens?: number; output_tokens?: number };
+              finalMessage?: string;
+              grading?: TaskGradingOutcome;
+              suggestedFailureCategory?: string;
+              failureReason?: string;
+              files?: Array<{ isDeliverable?: boolean }>;
+              manifestPreview?: { usable?: boolean };
+            };
+            const usable = Boolean(r.manifestPreview?.usable);
+            const deliverableCount = Array.isArray(r.files) ? r.files.filter((f) => Boolean(f.isDeliverable)).length : 0;
+            const tokensUsed = Number(r.usage?.input_tokens || 0) + Number(r.usage?.output_tokens || 0);
+            batchJob.results.push({
+              taskId: tid,
+              status: 'done',
+              usable,
+              score: r.grading?.score ?? (usable ? null : 0),
+              gradingStatus: r.grading?.status ?? (usable ? 'ungraded' : 'graded'),
+              gradingDetail: r.grading?.detail || '',
+              tokensUsed,
+              runtimeSec: Number(((r.durationMs || 0) / 1000).toFixed(1)),
+              deliverableCount,
+              finalMessage: String(r.finalMessage || ''),
+              failureCategory: String(r.suggestedFailureCategory || 'None'),
+              failureReason: String(r.failureReason || ''),
+            });
+          } else {
+            batchJob.results.push({
+              taskId: tid,
+              status: 'error',
+              usable: false,
+              score: 0,
+              gradingStatus: 'graded',
+              gradingDetail: childJob.error || 'NIM inference failed.',
+              tokensUsed: childJob.tokensUsed || 0,
+              runtimeSec: 0,
+              deliverableCount: 0,
+              finalMessage: '',
+              failureCategory: 'Other',
+              failureReason: childJob.error || 'NIM inference failed.',
+              error: childJob.error || 'NIM inference failed.',
+            });
+          }
+          batchJob.completedCount++;
+        }
+        batchJob.currentTaskId = null;
+        batchJob.currentTaskMessage = undefined;
+        batchJob.status = batchJob.cancelled ? 'cancelled' : 'done';
+      } catch (err) {
+        batchJob.currentTaskId = null;
+        batchJob.status = 'error';
+        batchJob.error = err instanceof Error ? err.message : 'Batch inference failed.';
+      }
+    })();
+
+    res.status(202).json({
+      ok: true,
+      batchId: batchJob.id,
+      totalTasks: batchJob.totalTasks,
+    });
+  });
+
+  app.get('/api/nim/batch-inference/status/:batchId', (req: Request, res: Response) => {
+    const job = nimBatchJobs.get(String(req.params.batchId || '').trim());
+    if (!job) {
+      res.status(404).json({ error: 'Batch inference job not found.' });
+      return;
+    }
+    res.json({
+      ok: job.status !== 'error',
+      ...job,
+    });
+  });
+
+  app.post('/api/nim/batch-inference/cancel/:batchId', (req: Request, res: Response) => {
+    const job = nimBatchJobs.get(String(req.params.batchId || '').trim());
+    if (!job) {
+      res.status(404).json({ error: 'Batch inference job not found.' });
+      return;
+    }
+    job.cancelled = true;
+    res.json({ ok: true, batchId: job.id, cancelled: true });
+  });
+
   // Confined Python/file sandbox endpoints for browser-direct llama.cpp 1-task testing
   app.post('/api/sandbox/session', async (req: Request, res: Response) => {
     cleanupExpiredSandboxes();
@@ -3781,14 +4616,14 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         ? body.taskId.trim().replace(/[^a-zA-Z0-9._-]/g, '_')
         : '';
     if (!rawTaskId) {
-      res.status(400).json({ error: 'taskId is required to stream a task from the Hugging Face dataset.' });
+      res.status(400).json({ error: 'taskId is required to load a task from local store or Hugging Face.' });
       return;
     }
 
     const hfToken = process.env.HF_TOKEN?.trim() || process.env.HUGGING_FACE_HUB_TOKEN?.trim() || '';
-    if (!hfToken) {
+    if (!hfToken && !hasTaskInLocalStore(rawTaskId)) {
       res.status(400).json({
-        error: 'HF_TOKEN is not set in server environment. Add HF_TOKEN in Settings -> Secrets and retry.',
+        error: `Task "${rawTaskId}" is not in local dataset store (${getDatasetRootDir()}) and HF_TOKEN is not set.`,
       });
       return;
     }
@@ -3800,7 +4635,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
     const seededList: string[] = [];
 
     try {
-      const streamed = await streamSingleHfTask(rawTaskId, hfToken);
+      const streamed = await loadTaskForExecution(rawTaskId, hfToken, true);
       const streamedInstruction = streamed.instruction;
       const streamedSkippedWorkspaceFiles = streamed.skippedFiles.filter(
         (s) => s.reason !== 'excluded-grader-or-docker' && s.reason !== 'excluded-docker-mcp-runtime'
@@ -3839,6 +4674,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
 
       res.json({
         ok: true,
+        source: streamed.source,
         sessionId,
         taskId: rawTaskId,
         instruction: streamedInstruction,
@@ -3909,10 +4745,10 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         rewardScale: 1,
         mode: usable ? 'ungraded' : 'no-deliverable',
         detail: usable
-          ? 'Deliverable written; post-run grading requires HF_TOKEN.'
+          ? 'Deliverable written; post-run grading requires cached tests/ or HF_TOKEN.'
           : 'No new or modified deliverable file was written to disk.',
       };
-      if (hfToken) {
+      if (hfToken || hasLocalTestsForTask(session.taskId)) {
         try {
           grading = await gradeTaskDeliverables({
             taskId: session.taskId,
@@ -3944,19 +4780,39 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         .digest('hex')
         .slice(0, 16);
 
+      const manifestPreview = {
+        task_id: session.taskId,
+        model_api: `openai-compatible/${modelName}`,
+        harness_sha256_prefix: harnessHash,
+        usable,
+        score: grading.score,
+        grading_status: grading.status,
+        generated_at: new Date().toISOString(),
+      };
+
+      saveTaskRunOutput({
+        taskId: session.taskId,
+        model: modelName,
+        durationMs: Math.max(0, Number(body.durationMs) || 0),
+        usage: {
+          input_tokens: Math.max(0, Number(body.inputTokens) || 0),
+          output_tokens: Math.max(0, Number(body.outputTokens) || 0),
+        },
+        finalMessage,
+        grading,
+        usable,
+        failureCategory: usable ? 'None' : 'Stopped Early',
+        failureReason: grading.detail,
+        manifestPreview,
+        files: producedFiles,
+        workdir: session.workdir,
+      });
+
       res.json({
         ok: true,
         taskId: session.taskId,
         grading,
-        manifestPreview: {
-          task_id: session.taskId,
-          model_api: `openai-compatible/${modelName}`,
-          harness_sha256_prefix: harnessHash,
-          usable,
-          score: grading.score,
-          grading_status: grading.status,
-          generated_at: new Date().toISOString(),
-        },
+        manifestPreview,
         files: producedFiles,
       });
     } finally {
