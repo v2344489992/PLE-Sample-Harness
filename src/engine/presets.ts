@@ -218,6 +218,32 @@ export const WORKBENCH_PRESETS: Array<{
     },
   },
   {
+    id: 'pc-vm-docker-mcp',
+    label: 'PC Linux VM (Docker + MCP)',
+    subtitle: 'Ubuntu/WSL2 · Docker + Streamable HTTP MCP',
+    patch: {
+      architecture: 'custom-openai',
+      providerRoute: 'nvidia-nim',
+      executionPattern: 'pc-vm-mcp',
+      modelId: 'openai-compatible/nvidia/nemotron-3-ultra-550b-a55b',
+      baseUrl: 'https://integrate.api.nvidia.com/v1',
+      apiKeyEnvVar: 'NVIDIA_API_KEY',
+      vmUseDocker: true,
+      vmMcpServers: [
+        {
+          id: 'vm-local-mcp',
+          name: 'vm-tools',
+          url: 'http://127.0.0.1:8000/mcp/',
+          enabled: true,
+        },
+      ],
+      enablePromptCaching: false,
+      omitSamplingParams: false,
+      maxTokens: 16384,
+      includeDotEnv: false,
+    },
+  },
+  {
     id: 'kaggle-pattern-b-nim',
     label: 'Kaggle Notebook (Pattern B)',
     subtitle: 'No-Docker Mock Eval · NVIDIA NIM via Secrets',
@@ -259,6 +285,15 @@ export const DEFAULT_CONFIG: SubmissionConfig = {
   includeDotEnv: false,
   privateRepoConfirmed: false,
   localTunnelUrl: 'https://your-quick-tunnel.trycloudflare.com/v1',
+  vmUseDocker: true,
+  vmMcpServers: [
+    {
+      id: 'vm-local-mcp',
+      name: 'vm-tools',
+      url: 'http://127.0.0.1:8000/mcp/',
+      enabled: false,
+    },
+  ],
   llamaContextSize: 131072,
   llamaTopology: 'local-docker',
   llamaModelSource: 'hf',

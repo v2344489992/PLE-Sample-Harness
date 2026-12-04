@@ -1,7 +1,23 @@
-import { Check, CheckSquare, Copy, Square } from 'lucide-react';
-import { useState } from 'react';
+import { Check, CheckSquare, Copy, RefreshCw, Square } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { buildRunbookSteps } from '../engine/runbook';
 import { SubmissionConfig } from '../types/ple';
+
+interface VmStatusResponse {
+  ok: boolean;
+  platform: string;
+  arch: string;
+  nodeVersion: string;
+  port: number;
+  python: { ok: boolean; output: string };
+  uv: { ok: boolean; output: string };
+  dockerInstalled: boolean;
+  dockerDaemonRunning: boolean;
+  dockerDetail: string;
+  git: { ok: boolean; output: string };
+  pleSubmodulePresent: boolean;
+  envMcpServers: Array<{ name: string; url: string }>;
+}
 
 interface RunbookViewProps {
   config: SubmissionConfig;
@@ -17,15 +33,42 @@ export function RunbookView({
   onClearProgress,
 }: RunbookViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [vmStatus, setVmStatus] = useState<VmStatusResponse | null>(null);
+  const [loadingVm, setLoadingVm] = useState<boolean>(false);
+  const [vmError, setVmError] = useState<string | null>(null);
+
   const steps = buildRunbookSteps(config);
   const completedCount = steps.filter((s) => completedIds.includes(s.id)).length;
   const pct = steps.length > 0 ? Math.round((completedCount / steps.length) * 100) : 0;
+
+  const fetchVmStatus = useCallback(async () => {
+    setLoadingVm(true);
+    setVmError(null);
+    try {
+      const resp = await fetch('/api/vm/status');
+      if (!resp.ok) {
+        throw new Error(`Status check failed (HTTP ${resp.status})`);
+      }
+      const data = (await resp.json()) as VmStatusResponse;
+      setVmStatus(data);
+    } catch (err) {
+      setVmError(err instanceof Error ? err.message : 'Failed checking VM host environment.');
+    } finally {
+      setLoadingVm(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchVmStatus();
+  }, [fetchVmStatus]);
 
   const handleCopy = async (id: string, cmd: string) => {
     await navigator.clipboard.writeText(cmd);
     setCopiedId(id);
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };
+
+  const configuredEnabledMcps = (config.vmMcpServers ?? []).filter((s) => s.enabled && s.url.trim());
 
   return (
     <div className="max-w-5xl mx-auto px-5 py-7 lg:px-8">
@@ -41,6 +84,10 @@ export function RunbookView({
                 ? 'Standard Docker Host'
                 : config.executionPattern === 'kaggle-pattern-a'
                 ? 'Kaggle Pattern A (GPU + Tunnel)'
+                : config.executionPattern === 'pc-vm-mcp'
+                ? config.vmUseDocker
+                  ? 'PC Linux VM (Docker + MCP)'
+                  : 'PC Linux VM (No-Docker + MCP)'
                 : 'Kaggle Pattern B (No-Docker Mock Eval)'}
             </span>
             <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
@@ -70,6 +117,110 @@ export function RunbookView({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Live VM & MCP Host Environment Readiness */}
+      <div className="mb-6 bg-[#111A2B] border border-slate-800/90 rounded-lg p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              VM &amp; Streamable HTTP MCP Host Readiness
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Live check of the machine running this Workbench backend (local PC, Linux VM, WSL2, or container).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchVmStatus()}
+            disabled={loadingVm}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingVm ? 'animate-spin' : ''}`} />
+            <span>{loadingVm ? 'Checking...' : 'Refresh Check'}</span>
+          </button>
+        </div>
+
+        {vmError && (
+          <div className="text-xs font-mono text-red-300 bg-[#0B111E] border border-red-500/40 rounded px-3 py-2">
+            {vmError}
+          </div>
+        )}
+
+        {vmStatus && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-xs bg-[#0B111E] border border-slate-800/80 rounded-md p-4">
+            <div>
+              <div className="text-slate-400">Host OS / Node</div>
+              <div className="font-mono tabular-nums text-slate-100 font-semibold mt-1">
+                {vmStatus.platform}/{vmStatus.arch}
+              </div>
+              <div className="font-mono tabular-nums text-[11px] text-slate-400 mt-0.5">
+                {vmStatus.nodeVersion} · :{vmStatus.port}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-400">Python 3</div>
+              <div className={`font-mono font-semibold mt-1 ${vmStatus.python.ok ? 'text-emerald-400' : 'text-red-400'}`}>
+                {vmStatus.python.ok ? 'Ready' : 'Missing'}
+              </div>
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5 truncate" title={vmStatus.python.output}>
+                {vmStatus.python.output}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-400">uv CLI</div>
+              <div className={`font-mono font-semibold mt-1 ${vmStatus.uv.ok ? 'text-emerald-400' : 'text-amber-300'}`}>
+                {vmStatus.uv.ok ? 'Ready' : 'Not Installed'}
+              </div>
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5 truncate" title={vmStatus.uv.output}>
+                {vmStatus.uv.output}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-400">Docker Engine</div>
+              <div
+                className={`font-mono font-semibold mt-1 ${
+                  vmStatus.dockerDaemonRunning
+                    ? 'text-emerald-400'
+                    : vmStatus.dockerInstalled
+                    ? 'text-amber-300'
+                    : 'text-slate-400'
+                }`}
+              >
+                {vmStatus.dockerDaemonRunning
+                  ? 'Daemon Running'
+                  : vmStatus.dockerInstalled
+                  ? 'CLI Only (Daemon Off)'
+                  : 'Not Installed'}
+              </div>
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5 truncate" title={vmStatus.dockerDetail}>
+                {vmStatus.dockerDetail}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-400">ple/ Submodule</div>
+              <div className={`font-mono font-semibold mt-1 ${vmStatus.pleSubmodulePresent ? 'text-emerald-400' : 'text-amber-300'}`}>
+                {vmStatus.pleSubmodulePresent ? 'Cloned' : 'Not Cloned'}
+              </div>
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5">
+                {vmStatus.pleSubmodulePresent ? 'ple/eval found' : 'Run git clone ple'}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-400">MCP Endpoints</div>
+              <div
+                className={`font-mono font-semibold mt-1 ${
+                  vmStatus.envMcpServers.length + configuredEnabledMcps.length > 0 ? 'text-emerald-400' : 'text-slate-300'
+                }`}
+              >
+                {vmStatus.envMcpServers.length} env · {configuredEnabledMcps.length} config
+              </div>
+              <div className="font-mono text-[11px] text-slate-400 mt-0.5 truncate">
+                {vmStatus.envMcpServers[0]?.url || configuredEnabledMcps[0]?.url || 'http://127.0.0.1:8000/mcp/'}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Runbook Steps */}

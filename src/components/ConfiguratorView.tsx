@@ -40,6 +40,11 @@ const EXECUTION_PATTERNS: Array<{
     label: 'Kaggle Pattern B (No-Docker Mock)',
     summary: 'Run kit validate and local_orch/mock_eval.py inside a Kaggle Notebook before Docker handoff.',
   },
+  {
+    id: 'pc-vm-mcp',
+    label: 'PC Linux VM (Docker + MCP)',
+    summary: 'Run the workbench, Streamable HTTP MCP servers, and optional Docker Harbor eval inside a PC Linux VM or WSL2.',
+  },
 ];
 
 export function ConfiguratorView({
@@ -695,6 +700,128 @@ export function ConfiguratorView({
                     }
                     className="w-full px-3 py-2 text-xs font-mono tabular-nums bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
                   />
+                </div>
+              </div>
+            )}
+
+            {config.executionPattern === 'pc-vm-mcp' && (
+              <div className="mt-4 pt-4 border-t border-slate-800/80 space-y-4">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={config.vmUseDocker}
+                    onChange={(e) => onChange({ vmUseDocker: e.target.checked })}
+                    className="mt-0.5 accent-amber-500 rounded"
+                  />
+                  <span>
+                    <span className="block text-xs font-medium text-slate-200">
+                      Docker Engine enabled in VM (Harbor 0.20.0 + task MCP containers)
+                    </span>
+                    <span className="block text-[11px] text-slate-400">
+                      Enable for full <span className="font-mono">kit check</span> and <span className="font-mono">eval/run.py</span> grading inside Ubuntu/WSL2. Uncheck to run lightweight <span className="font-mono">local_orch/mock_eval.py</span> + HTTP MCP without Docker.
+                    </span>
+                  </span>
+                </label>
+
+                <div className="bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-100">
+                        VM Streamable HTTP MCP Servers (<span className="font-mono">MCP_SERVERS_JSON</span>)
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Generated <span className="font-mono">local_orch/vm_setup.sh</span> starts <span className="font-mono">local_orch/vm_mcp_server.py</span> on <span className="font-mono">http://127.0.0.1:8000/mcp/</span>.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const existing = config.vmMcpServers ?? [];
+                        const nextIdx = existing.length + 1;
+                        onChange({
+                          vmMcpServers: [
+                            ...existing,
+                            {
+                              id: `mcp-${Date.now()}`,
+                              name: `vm-mcp-${nextIdx}`,
+                              url: `http://127.0.0.1:${8000 + nextIdx - 1}/mcp/`,
+                              enabled: true,
+                            },
+                          ],
+                        });
+                      }}
+                      className="px-2.5 py-1.5 text-[11px] font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-amber-300 rounded whitespace-nowrap shrink-0"
+                    >
+                      + Add MCP Server
+                    </button>
+                  </div>
+
+                  {(config.vmMcpServers ?? []).length === 0 ? (
+                    <div className="text-[11px] text-slate-500 font-mono py-1">
+                      No VM MCP servers configured. Click &ldquo;+ Add MCP Server&rdquo; to register a Streamable HTTP endpoint.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {(config.vmMcpServers ?? []).map((srv) => (
+                        <div key={srv.id} className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <label className="inline-flex items-center gap-2 text-xs text-slate-300 shrink-0 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={srv.enabled}
+                              onChange={(e) =>
+                                onChange({
+                                  vmMcpServers: (config.vmMcpServers ?? []).map((item) =>
+                                    item.id === srv.id ? { ...item, enabled: e.target.checked } : item
+                                  ),
+                                })
+                              }
+                              className="accent-amber-500 rounded"
+                            />
+                            <span className="text-[11px] text-slate-400">On</span>
+                          </label>
+                          <input
+                            type="text"
+                            aria-label="MCP server name"
+                            value={srv.name}
+                            onChange={(e) =>
+                              onChange({
+                                vmMcpServers: (config.vmMcpServers ?? []).map((item) =>
+                                  item.id === srv.id ? { ...item, name: e.target.value } : item
+                                ),
+                              })
+                            }
+                            placeholder="vm-tools"
+                            className="sm:w-36 px-2.5 py-1.5 text-xs font-mono bg-[#111A2B] border border-slate-700/80 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+                          />
+                          <input
+                            type="text"
+                            aria-label="MCP Streamable HTTP URL"
+                            value={srv.url}
+                            onChange={(e) =>
+                              onChange({
+                                vmMcpServers: (config.vmMcpServers ?? []).map((item) =>
+                                  item.id === srv.id ? { ...item, url: e.target.value } : item
+                                ),
+                              })
+                            }
+                            placeholder="http://127.0.0.1:8000/mcp/"
+                            className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-[#111A2B] border border-slate-700/80 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChange({
+                                vmMcpServers: (config.vmMcpServers ?? []).filter((item) => item.id !== srv.id),
+                              })
+                            }
+                            className="px-2 py-1.5 text-[11px] text-slate-400 hover:text-red-300 border border-slate-800 hover:border-red-500/40 rounded whitespace-nowrap shrink-0"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

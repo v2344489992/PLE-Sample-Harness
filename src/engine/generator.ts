@@ -3108,10 +3108,12 @@ Rules for automated or human contributors editing this PLE submission repository
 }
 
 function buildMockEvalPy(): string {
-  return `"""No-Docker local WebSocket orchestrator for Kaggle Pattern B / fast dev testing.
+  return `"""No-Docker local WebSocket orchestrator for PC VM / Kaggle Pattern B / fast dev testing.
 
-Save OUTSIDE your submission git repo (e.g., /kaggle/working/local_orch/mock_eval.py)
+Save OUTSIDE your submission git repo (e.g., ../local_orch/mock_eval.py)
 so manifest.json hashes are never polluted. Matches docs/protocol.md v1 frames.
+Supports live Streamable HTTP MCP servers via MCP_SERVERS_JSON, e.g.:
+  export MCP_SERVERS_JSON='[{"name":"vm-tools","url":"http://127.0.0.1:8000/mcp/"}]'
 """
 
 import asyncio
@@ -3119,6 +3121,9 @@ import base64
 import json
 import os
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 import websockets
 
@@ -3127,7 +3132,36 @@ WORKDIR.mkdir(parents=True, exist_ok=True)
 PORT = int(os.environ.get("PORT", "8765"))
 
 
+def load_mcp_servers() -> list[dict]:
+    raw = os.environ.get("MCP_SERVERS_JSON", "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [
+                {"name": str(s["name"]), "url": str(s["url"])}
+                for s in parsed
+                if isinstance(s, dict) and s.get("name") and s.get("url")
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def mcp_url_allowed(url: str, servers: list[dict]) -> bool:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return False
+    for srv in servers:
+        base = str(srv.get("url") or "")
+        if base and (url == base or url.startswith(base.rstrip("/") + "/") or ("?" not in base and url.startswith(base + "?"))):
+            return True
+    return False
+
+
 async def run_mock_task() -> None:
+    mcp_servers = load_mcp_servers()
     uri = f"ws://127.0.0.1:{PORT}"
     ws = None
     for _ in range(40):
@@ -3139,12 +3173,18 @@ async def run_mock_task() -> None:
     if ws is None:
         raise RuntimeError(f"serve.py did not bind to 0.0.0.0:{PORT} in time")
 
+    default_instr = os.environ.get(
+        "PLE_INSTRUCTION",
+        "Inspect workdir, compute 2+2 in Python, and write result.txt."
+        + (" Call available MCP tools if helpful." if mcp_servers else ""),
+    )
+
     async with ws:
         await ws.send(json.dumps({
             "type": "task",
             "protocol": 1,
             "session": "local-mock-test",
-            "instruction": "Inspect workdir, compute 2+2 in Python, and write result.txt.",
+            "instruction": default_instr,
             "workdir": str(WORKDIR),
             "limits": {
                 "agent_timeout_sec": 300,
@@ -3152,7 +3192,7 @@ async def run_mock_task() -> None:
                 "max_output_bytes": 100000,
                 "max_write_bytes": 10000000,
             },
-            "mcp_servers": [],
+            "mcp_servers": mcp_servers,
         }))
 
         while True:
@@ -3201,17 +3241,62 @@ async def run_mock_task() -> None:
                     f.write(data)
                 await ws.send(json.dumps({"type": "result", "id": msg["id"], "ok": True, "size": p.stat().st_size}))
             elif mtype == "http":
-                # Echo an empty JSON-RPC result for Streamable HTTP MCP smoke tests
-                resp_b64 = base64.b64encode(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}).encode()).decode("ascii")
-                await ws.send(json.dumps({
-                    "type": "result",
-                    "id": msg["id"],
-                    "ok": True,
-                    "status": 200,
-                    "headers": {"content-type": "application/json"},
-                    "body_b64": resp_b64,
-                    "truncated": False,
-                }))
+                target_url = str(msg.get("url") or "")
+                if not mcp_servers:
+                    resp_b64 = base64.b64encode(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}).encode()).decode("ascii")
+                    await ws.send(json.dumps({
+                        "type": "result",
+                        "id": msg["id"],
+                        "ok": True,
+                        "status": 200,
+                        "headers": {"content-type": "application/json"},
+                        "body_b64": resp_b64,
+                        "truncated": False,
+                    }))
+                elif not mcp_url_allowed(target_url, mcp_servers):
+                    await ws.send(json.dumps({
+                        "type": "result",
+                        "id": msg["id"],
+                        "ok": False,
+                        "error": f"URL not in configured mcp_servers: {target_url}",
+                    }))
+                else:
+                    req_body = base64.b64decode(msg.get("body_b64") or "")
+                    req_headers = dict(msg.get("headers") or {})
+                    method = str(msg.get("method") or "POST").upper()
+                    timeout_sec = min(int(msg.get("timeout_sec", 60)), 120)
+                    req = urllib.request.Request(target_url, data=req_body if method != "GET" else None, headers=req_headers, method=method)
+                    try:
+                        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                            raw_resp = resp.read(10_000_000)
+                            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                            await ws.send(json.dumps({
+                                "type": "result",
+                                "id": msg["id"],
+                                "ok": True,
+                                "status": resp.status,
+                                "headers": resp_headers,
+                                "body_b64": base64.b64encode(raw_resp).decode("ascii"),
+                                "truncated": False,
+                            }))
+                    except urllib.error.HTTPError as he:
+                        err_body = he.read(1_000_000)
+                        await ws.send(json.dumps({
+                            "type": "result",
+                            "id": msg["id"],
+                            "ok": True,
+                            "status": he.code,
+                            "headers": {k.lower(): v for k, v in he.headers.items()},
+                            "body_b64": base64.b64encode(err_body).decode("ascii"),
+                            "truncated": False,
+                        }))
+                    except Exception as exc:
+                        await ws.send(json.dumps({
+                            "type": "result",
+                            "id": msg["id"],
+                            "ok": False,
+                            "error": f"MCP http proxy failed: {exc}",
+                        }))
             elif mtype in ("log", "usage"):
                 print(f"[{mtype}]", json.dumps(msg))
             elif mtype in ("done", "error"):
@@ -3430,6 +3515,262 @@ function buildLlamaServerSh(c: SubmissionConfig): string {
 set -euo pipefail
 
 ${buildLlamaServerCommand(c)}
+`;
+}
+
+function buildVmSetupSh(c: SubmissionConfig): string {
+  const enabledMcps = (c.vmMcpServers || [])
+    .filter((s) => s.enabled && s.name.trim() && s.url.trim())
+    .map((s) => ({ name: s.name.trim(), url: s.url.trim() }));
+  const mcpJson = JSON.stringify(enabledMcps);
+  return `#!/usr/bin/env bash
+# PC Linux VM (Ubuntu 22.04/24.04 or WSL2) bootstrap for PLE Submission Workbench + MCP
+set -euo pipefail
+
+echo "==> Checking base tooling (node, python3, git, uv, docker)..."
+command -v node >/dev/null 2>&1 || { echo "Install Node.js 20+ (e.g. curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs)"; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "Install Python 3.11+ (sudo apt-get install -y python3 python3-venv)"; exit 1; }
+command -v git >/dev/null 2>&1 || { echo "Install git (sudo apt-get install -y git)"; exit 1; }
+
+if ! command -v uv >/dev/null 2>&1; then
+  echo "==> Installing uv..."
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.local/bin:$PATH"
+fi
+
+if [ "${c.vmUseDocker ? '1' : '0'}" = "1" ]; then
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    echo "==> Docker daemon detected."
+    uv tool install harbor==0.20.0 --with websockets || true
+  else
+    echo "WARNING: Docker daemon is not running in this VM."
+    echo "Install/start Docker Engine (sudo apt-get install -y docker.io && sudo usermod -aG docker $USER) for full eval/run.py + task MCP containers."
+  fi
+fi
+
+if [ ! -f ".env" ] && [ -f ".env.example" ]; then
+  cp .env.example .env
+  echo "==> Created .env from .env.example (edit .env to add NVIDIA_API_KEY / HF_TOKEN if needed)."
+fi
+
+echo "==> Installing Workbench Node dependencies..."
+npm install
+
+echo "==> Starting local VM Streamable HTTP MCP server on http://127.0.0.1:8000/mcp/ ..."
+export MCP_SERVERS_JSON='${mcpJson}'
+python3 local_orch/vm_mcp_server.py &
+MCP_PID=$!
+trap 'kill $MCP_PID 2>/dev/null || true' EXIT
+
+echo "==> Starting PLE Submission Workbench on http://0.0.0.0:3000"
+echo "    (Forward TCP port 3000 in VirtualBox/VMware NAT settings to open in host browser)"
+npm run dev
+`;
+}
+
+function buildVmMcpServerPy(): string {
+  return `#!/usr/bin/env python3
+"""Zero-dependency Streamable HTTP MCP server for PC VM testing.
+
+Exposes JSON-RPC 2.0 over HTTP POST at http://127.0.0.1:8000/mcp/
+Compatible with custom-openai-harness/taskbridge.py, local_orch/mock_eval.py,
+and the PLE Workbench Live MCP bridge (/api/mcp/probe + sandbox tools).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+HOST = os.environ.get("VM_MCP_HOST", "127.0.0.1")
+PORT = int(os.environ.get("VM_MCP_PORT", "8000"))
+WORKDIR = Path(os.environ.get("PLE_WORKDIR", "./local_orch/workdir")).resolve()
+WORKDIR.mkdir(parents=True, exist_ok=True)
+PROTOCOL_VERSION = "2025-06-18"
+
+UNIT_FACTORS = {
+    ("mm", "m"): 1e-3,
+    ("m", "mm"): 1e3,
+    ("cm", "m"): 1e-2,
+    ("m", "cm"): 1e2,
+    ("in", "mm"): 25.4,
+    ("mm", "in"): 1.0 / 25.4,
+    ("ft", "m"): 0.3048,
+    ("m", "ft"): 1.0 / 0.3048,
+    ("mpa", "psi"): 145.0377377,
+    ("psi", "mpa"): 1.0 / 145.0377377,
+    ("kpa", "pa"): 1000.0,
+    ("pa", "kpa"): 1e-3,
+    ("kn", "n"): 1000.0,
+    ("n", "kn"): 1e-3,
+    ("kw", "w"): 1000.0,
+    ("w", "kw"): 1e-3,
+}
+
+TOOLS = [
+    {
+        "name": "vm_workspace_info",
+        "description": "List files and sizes inside the VM MCP workspace directory.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subdir": {"type": "string", "description": "Optional relative subdirectory"}
+            },
+        },
+    },
+    {
+        "name": "unit_convert",
+        "description": "Convert engineering quantities between common SI/Imperial units (mm/m/in/ft, MPa/psi, kN/N, kW/W).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "value": {"type": "number"},
+                "from_unit": {"type": "string"},
+                "to_unit": {"type": "string"},
+            },
+            "required": ["value", "from_unit", "to_unit"],
+        },
+    },
+    {
+        "name": "record_mcp_action",
+        "description": "Persist a structured engineering MCP action/payload JSON entry into output/mcp_actions.json inside workdir.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string"},
+                "payload": {"type": "object"},
+            },
+            "required": ["action", "payload"],
+        },
+    },
+]
+
+
+def _safe_resolve(rel: str) -> Path:
+    cleaned = (rel or ".").lstrip("/")
+    resolved = (WORKDIR / cleaned).resolve()
+    if resolved != WORKDIR and WORKDIR not in resolved.parents:
+        raise ValueError(f"Path escapes VM MCP workdir: {rel}")
+    return resolved
+
+
+def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "vm_workspace_info":
+        target = _safe_resolve(str(args.get("subdir") or "."))
+        if not target.exists():
+            return {"content": [{"type": "text", "text": f"Directory not found: {target}"}], "isError": True}
+        entries = []
+        for p in sorted(target.iterdir())[:100]:
+            kind = "dir" if p.is_dir() else f"{p.stat().st_size}B"
+            entries.append(f"{p.name} ({kind})")
+        return {"content": [{"type": "text", "text": "\\n".join(entries) or "(empty directory)"}]}
+
+    if name == "unit_convert":
+        val = float(args["value"])
+        u_from = str(args["from_unit"]).strip().lower()
+        u_to = str(args["to_unit"]).strip().lower()
+        if u_from == u_to:
+            out_val = val
+        elif (u_from, u_to) in UNIT_FACTORS:
+            out_val = val * UNIT_FACTORS[(u_from, u_to)]
+        else:
+            return {
+                "content": [{"type": "text", "text": f"Unsupported conversion: {u_from} -> {u_to}"}],
+                "isError": True,
+            }
+        return {"content": [{"type": "text", "text": json.dumps({"value": val, "from": u_from, "to": u_to, "result": out_val})}]}
+
+    if name == "record_mcp_action":
+        out_file = _safe_resolve("output/mcp_actions.json")
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        existing = []
+        if out_file.is_file():
+            try:
+                existing = json.loads(out_file.read_text(encoding="utf-8"))
+                if not isinstance(existing, list):
+                    existing = []
+            except Exception:
+                existing = []
+        entry = {"action": str(args.get("action") or "action"), "payload": args.get("payload") or {}}
+        existing.append(entry)
+        out_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+        return {"content": [{"type": "text", "text": f"Recorded MCP action #{len(existing)} to output/mcp_actions.json"}]}
+
+    return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
+
+
+class McpHandler(BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, status: int, payload: Any, session_id: str | None = None) -> None:
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        if session_id:
+            self.send_header("Mcp-Session-Id", session_id)
+        self.send_header("MCP-Protocol-Version", PROTOCOL_VERSION)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self) -> None:
+        if not self.path.startswith("/mcp"):
+            self._send_json(404, {"error": "Expected /mcp endpoint"})
+            return
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(min(length, 10_000_000))
+        try:
+            req = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}})
+            return
+
+        method = req.get("method", "")
+        rid = req.get("id")
+        params = req.get("params") or {}
+        sid = self.headers.get("Mcp-Session-Id") or str(uuid.uuid4())
+
+        if method == "notifications/initialized":
+            self.send_response(202)
+            self.send_header("Mcp-Session-Id", sid)
+            self.end_headers()
+            return
+        if method == "initialize":
+            self._send_json(200, {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "ple-vm-mcp", "version": "1.0.0"},
+                },
+            }, session_id=sid)
+            return
+        if method == "tools/list":
+            self._send_json(200, {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}, session_id=sid)
+            return
+        if method == "tools/call":
+            tname = str(params.get("name") or "")
+            targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            res = _call_tool(tname, targs)
+            self._send_json(200, {"jsonrpc": "2.0", "id": rid, "result": res}, session_id=sid)
+            return
+
+        self._send_json(200, {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }, session_id=sid)
+
+
+if __name__ == "__main__":
+    print(f"VM Streamable HTTP MCP server listening on http://{HOST}:{PORT}/mcp/ (workdir={WORKDIR})", flush=True)
+    ThreadingHTTPServer((HOST, PORT), McpHandler).serve_forever()
 `;
 }
 
@@ -3675,6 +4016,22 @@ export function generateRepositoryFiles(config: SubmissionConfig): GeneratedFile
       language: 'bash',
       purpose: 'Full Docker host evaluation, artifact verification, and single-commit submission script.',
       content: buildDockerEvalSh(config),
+    },
+    {
+      id: 'local_orch/vm_setup.sh',
+      zone: 'external',
+      path: 'local_orch/vm_setup.sh',
+      language: 'bash',
+      purpose: 'PC Linux VM (Ubuntu/WSL2) bootstrap launching local Streamable HTTP MCP + PLE Workbench on :3000.',
+      content: buildVmSetupSh(config),
+    },
+    {
+      id: 'local_orch/vm_mcp_server.py',
+      zone: 'external',
+      path: 'local_orch/vm_mcp_server.py',
+      language: 'python',
+      purpose: 'Zero-dependency Python 3.11 Streamable HTTP MCP server for VM testing and mock_eval.py.',
+      content: buildVmMcpServerPy(),
     }
   );
 

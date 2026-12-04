@@ -43,6 +43,71 @@ export function buildRunbookSteps(config: SubmissionConfig): RunbookStep[] {
         critical: true,
       }
     );
+  } else if (config.executionPattern === 'pc-vm-mcp') {
+    const enabledMcps = (config.vmMcpServers || []).filter((s) => s.enabled && s.name && s.url);
+    const mcpEnvJson = JSON.stringify(enabledMcps.map((s) => ({ name: s.name, url: s.url })));
+    const modelVal = config.modelId.replace(/^(google-cloud|openai-compatible)\//, '');
+
+    steps.push(
+      {
+        id: 'vm-1',
+        phase: '01. Linux VM & Workbench Setup',
+        title: 'Bootstrap Ubuntu / WSL2 VM dependencies and start Workbench (:3000)',
+        summary:
+          'Checks Node 20+, Python 3.11+, uv, and optional Docker Engine, creates .env from .env.example, and starts the Workbench on port 3000.',
+        command: `cp .env.example .env\nbash local_orch/vm_setup.sh`,
+        notes: 'Forward TCP port 3000 in VirtualBox/VMware NAT settings to access http://localhost:3000 from your host PC.',
+      },
+      {
+        id: 'vm-2',
+        phase: '02. Streamable HTTP MCP Server',
+        title: 'Start local VM MCP server (or task MCP container) on http://127.0.0.1:8000/mcp/',
+        summary:
+          'Runs a zero-dependency Streamable HTTP MCP server exposing vm_workspace_info, unit_convert, and record_mcp_action, or connect your own MCP endpoint in Dev & Eval Lab.',
+        command: `python3 local_orch/vm_mcp_server.py`,
+        notes: 'Uses Streamable HTTP JSON-RPC (POST /mcp/). If your MCP tool is stdio-only, wrap it with supergateway or mcp-proxy.',
+      },
+      {
+        id: 'vm-3',
+        phase: '03. Live Harness + MCP Test',
+        title: 'Drive serve.py + mock_eval.py with MCP_SERVERS_JSON inside the VM',
+        summary:
+          'Passes live MCP server descriptors into the Serve Protocol v1 task frame and verifies end-to-end tool discovery and mcp_call proxying.',
+        command: `export PORT=8765 MODEL_BASE_URL="${config.baseUrl}" MODEL_API_KEY="$${config.apiKeyEnvVar}" MODEL_NAME="${modelVal}"\nexport MCP_SERVERS_JSON='${mcpEnvJson}'\n(cd ${repoDir} && python3 serve.py) &\nSERVER_PID=$!\npython3 local_orch/mock_eval.py\nkill $SERVER_PID 2>/dev/null || true`,
+      }
+    );
+
+    if (config.vmUseDocker) {
+      const cliFlags =
+        config.providerRoute === 'google-cloud'
+          ? ''
+          : ` --env-file ../local_orch/local.env --model-base-url "${
+              config.providerRoute === 'local-llamacpp' && config.llamaTopology !== 'kaggle-tunnel'
+                ? 'http://localhost:8090/v1'
+                : config.providerRoute === 'local-llamacpp'
+                ? config.localTunnelUrl
+                : config.baseUrl
+            }"`;
+      steps.push({
+        id: 'vm-4',
+        phase: '04. VM Docker Evaluation',
+        title: 'Run kit check, eval/run.py, and kit artifacts inside the VM',
+        summary:
+          'Uses Docker Engine inside the Linux VM to spin up official task containers, built-in task MCP servers (e.g. OpenProject/Word), and container graders.',
+        command: `uv tool install harbor==0.20.0 --with websockets\ngit clone https://github.com/google-research/ple.git && cd ple\nuv run python -m kit check ${repoDir}${cliFlags} --cancel-test\nuv run python eval/run.py ${repoDir}${cliFlags}\nuv run python -m kit artifacts ${repoDir}`,
+        critical: true,
+      });
+    } else {
+      steps.push({
+        id: 'vm-4-nodocker',
+        phase: '04. No-Docker VM Verification',
+        title: 'Run Python + WebSocket self-tests and kit validate without Docker',
+        summary:
+          'Validates submission manifest, tool calls, and live MCP proxying natively in the VM; install Docker Engine before generating official competition artifacts/.',
+        command: `python3 tests/test_custom_openai_harness.py\nnode tests/test_protocol_ws.mjs`,
+        notes: 'Enable Docker Engine in the VM (or check "Use Docker Engine in VM") when ready to run eval/run.py.',
+      });
+    }
   } else {
     steps.push(
       {

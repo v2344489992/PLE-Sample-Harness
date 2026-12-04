@@ -295,6 +295,51 @@ const OFFICIAL_GOOGLE_CLOUD_MODELS = new Set([
         'Before final submission, pull your repo onto a Docker host and run kit check, eval/run.py, and kit artifacts.',
       focusSection: 'workflow',
     });
+  } else if (config.executionPattern === 'pc-vm-mcp') {
+    if (!config.vmUseDocker) {
+      findings.push({
+        id: 'vm-nodocker-reminder',
+        severity: 'warn',
+        ruleSource: 'kit artifacts',
+        title: 'PC VM running in No-Docker mode (mock_eval + native MCP only)',
+        detail:
+          'Without Docker Engine in the VM, you can run the Workbench, NIM/local LLM tests, and standalone Streamable HTTP MCP servers, but not official task containers.',
+        remediation:
+          'Enable Docker Engine in your Linux VM (and toggle VM Docker Engine on) before running kit check and eval/run.py.',
+        focusSection: 'workflow',
+      });
+    } else {
+      findings.push({
+        id: 'vm-docker-mcp-ready',
+        severity: 'pass',
+        ruleSource: 'kit artifacts',
+        title: 'PC Linux VM (Docker + Streamable HTTP MCP) workflow ready',
+        detail:
+          'Includes local_orch/vm_setup.sh, local_orch/vm_mcp_server.py, and full Docker Harbor evaluation commands.',
+        remediation: 'Verify docker info succeeds inside the VM before running eval/run.py.',
+        focusSection: 'workflow',
+      });
+    }
+    const invalidMcp = (config.vmMcpServers || []).filter((s) => {
+      if (!s.enabled) return false;
+      try {
+        const u = new URL(s.url);
+        return u.protocol !== 'http:' && u.protocol !== 'https:';
+      } catch {
+        return true;
+      }
+    });
+    if (invalidMcp.length > 0) {
+      findings.push({
+        id: 'vm-mcp-url-invalid',
+        severity: 'fail',
+        ruleSource: 'kit check',
+        title: 'Invalid VM MCP server URL',
+        detail: `Enabled MCP server(s) have invalid http/https URLs: ${invalidMcp.map((m) => m.name || m.url).join(', ')}.`,
+        remediation: 'Use a valid http:// or https:// Streamable HTTP MCP URL (e.g. http://127.0.0.1:8000/mcp/).',
+        focusSection: 'workflow',
+      });
+    }
   } else {
     findings.push({
       id: 'docker-eval-ready',

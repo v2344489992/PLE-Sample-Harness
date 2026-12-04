@@ -8,7 +8,14 @@ export type HarnessArchitecture = 'custom-openai' | 'modular-python' | 'pi-templ
 
 export type ProviderRoute = 'google-cloud' | 'nvidia-nim' | 'local-llamacpp';
 
-export type ExecutionPattern = 'docker-host' | 'kaggle-pattern-a' | 'kaggle-pattern-b';
+export type ExecutionPattern = 'docker-host' | 'pc-vm-mcp' | 'kaggle-pattern-a' | 'kaggle-pattern-b';
+
+export interface VmMcpServerConfig {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+}
 
 export type ThinkingLevel = 'high' | 'medium' | 'low';
 
@@ -41,6 +48,8 @@ export interface SubmissionConfig {
   includeDotEnv: boolean;
   privateRepoConfirmed: boolean;
   localTunnelUrl: string;
+  vmUseDocker: boolean;
+  vmMcpServers: VmMcpServerConfig[];
   llamaContextSize: number;
   llamaTopology: LlamaTopology;
   llamaModelSource: LlamaModelSource;

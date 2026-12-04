@@ -558,6 +558,357 @@ function resolveConfinedPath(baseDir: string, relativePath: string): string {
   return resolved;
 }
 
+interface McpServerDescriptor {
+  name: string;
+  url: string;
+}
+
+interface McpDiscoveredTool {
+  qualifiedName: string;
+  serverName: string;
+  toolName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const MCP_TOOL_DEFINITIONS = [
+  {
+    type: 'function',
+    function: {
+      name: 'mcp_find',
+      description: 'Search live Streamable HTTP MCP tools connected in this VM/session and inspect their input schemas.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Optional keyword or server name filter' },
+        },
+        required: [],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'mcp_call',
+      description: 'Call a live Streamable HTTP MCP tool discovered via mcp_find.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: 'Qualified tool name (e.g. vm-tools__unit_convert) or tool name' },
+          arguments: { type: 'object', description: 'JSON object of arguments matching inputSchema' },
+        },
+        required: ['name', 'arguments'],
+      },
+    },
+  },
+];
+
+function validateMcpServerUrl(rawUrl: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return { ok: false, error: 'MCP server URL is empty.' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: `Invalid URL: ${trimmed}` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: `Unsupported protocol "${parsed.protocol}" (use http:// or https://).` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Credentials in MCP URL are not allowed.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host.startsWith('169.254.') ||
+    host === '0.0.0.0' ||
+    host.startsWith('fe80:')
+  ) {
+    return { ok: false, error: `Blocked metadata/link-local MCP host: ${host}` };
+  }
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  const isPrivateIpv4 =
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+  if (!isLoopback && isPrivateIpv4 && process.env.MCP_ALLOW_LAN !== '1') {
+    return {
+      ok: false,
+      error: `Private LAN host "${host}" is blocked by default; use loopback (127.0.0.1/localhost), https://, or set MCP_ALLOW_LAN=1.`,
+    };
+  }
+  if (!isLoopback && parsed.protocol === 'http:' && process.env.MCP_ALLOW_LAN !== '1') {
+    return { ok: false, error: 'Non-loopback MCP servers must use https://.' };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+function parseEnvMcpServers(): McpServerDescriptor[] {
+  const raw = (process.env.MCP_SERVERS_JSON || '').trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((s): s is McpServerDescriptor => Boolean(s && typeof s.name === 'string' && typeof s.url === 'string'))
+      .map((s) => ({ name: s.name.trim(), url: s.url.trim() }))
+      .filter((s) => s.name && s.url);
+  } catch {
+    return [];
+  }
+}
+
+function normalizeMcpServerInputs(rawList: unknown): McpServerDescriptor[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: McpServerDescriptor[] = [];
+  for (const item of rawList.slice(0, 12)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.enabled === false) continue;
+    const name = typeof rec.name === 'string' ? rec.name.trim().replace(/[^a-zA-Z0-9._-]/g, '_') : '';
+    const url = typeof rec.url === 'string' ? rec.url.trim() : '';
+    if (name && url) out.push({ name, url });
+  }
+  return out;
+}
+
+class StreamableHttpMcpClient {
+  public readonly name: string;
+  public readonly url: string;
+  private sessionId: string | null = null;
+  private protocolVersion = '2025-06-18';
+  private nextId = 1;
+
+  constructor(name: string, url: string) {
+    this.name = name;
+    this.url = url;
+  }
+
+  private parseMessages(body: string): Array<Record<string, unknown>> {
+    const text = body.trim();
+    if (!text) return [];
+    const chunks =
+      text.startsWith('{') || text.startsWith('[')
+        ? [text]
+        : text
+            .split(/\r?\n\r?\n/)
+            .map((blk) =>
+              blk
+                .split(/\r?\n/)
+                .filter((l) => l.startsWith('data:'))
+                .map((l) => l.slice(5).trimStart())
+                .join('\n')
+            )
+            .filter(Boolean);
+    const out: Array<Record<string, unknown>> = [];
+    for (const chunk of chunks) {
+      try {
+        const parsed = JSON.parse(chunk);
+        for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+          if (item && typeof item === 'object') out.push(item as Record<string, unknown>);
+        }
+      } catch {
+        // ignore non-JSON SSE comments/pings
+      }
+    }
+    return out;
+  }
+
+  async rpc(method: string, params?: Record<string, unknown>, notify = false): Promise<Record<string, unknown>> {
+    const id = notify ? undefined : this.nextId++;
+    const payload: Record<string, unknown> = {
+      jsonrpc: '2.0',
+      method,
+      ...(params !== undefined ? { params } : {}),
+      ...(id !== undefined ? { id } : {}),
+    };
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': this.protocolVersion,
+    };
+    if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
+
+    const resp = await fetch(this.url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20000),
+    });
+    const sid = resp.headers.get('mcp-session-id');
+    if (sid) this.sessionId = sid;
+
+    if (notify) return {};
+    const bodyText = await resp.text();
+    if (resp.status >= 400) {
+      throw new Error(`${method}: HTTP ${resp.status}: ${bodyText.slice(0, 240)}`);
+    }
+    for (const msg of this.parseMessages(bodyText)) {
+      if (msg.id === id) {
+        if (msg.error) {
+          throw new Error(`${method}: ${JSON.stringify(msg.error).slice(0, 240)}`);
+        }
+        return (msg.result && typeof msg.result === 'object' ? msg.result : {}) as Record<string, unknown>;
+      }
+    }
+    throw new Error(`${method}: no matching JSON-RPC response`);
+  }
+
+  async initialize(): Promise<Record<string, unknown>> {
+    const res = await this.rpc('initialize', {
+      protocolVersion: this.protocolVersion,
+      capabilities: {},
+      clientInfo: { name: 'ple-workbench', version: '1.0' },
+    });
+    if (typeof res.protocolVersion === 'string' && res.protocolVersion) {
+      this.protocolVersion = res.protocolVersion;
+    }
+    await this.rpc('notifications/initialized', undefined, true).catch(() => undefined);
+    return res;
+  }
+
+  async listTools(): Promise<Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>> {
+    const tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const res = await this.rpc('tools/list', cursor ? { cursor } : {});
+      const list = Array.isArray(res.tools) ? res.tools : [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.name !== 'string' || !rec.name) continue;
+        tools.push({
+          name: rec.name,
+          description: typeof rec.description === 'string' ? rec.description : '',
+          inputSchema:
+            rec.inputSchema && typeof rec.inputSchema === 'object'
+              ? (rec.inputSchema as Record<string, unknown>)
+              : {},
+        });
+      }
+      cursor = typeof res.nextCursor === 'string' && res.nextCursor ? res.nextCursor : undefined;
+      if (!cursor) break;
+    }
+    return tools;
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+    const res = await this.rpc('tools/call', { name, arguments: args });
+    const content = Array.isArray(res.content) ? res.content : [];
+    const textParts: string[] = [];
+    for (const blk of content) {
+      if (blk && typeof blk === 'object') {
+        const rec = blk as Record<string, unknown>;
+        if (rec.type === 'text' && typeof rec.text === 'string') {
+          textParts.push(rec.text);
+        } else {
+          textParts.push(JSON.stringify(rec));
+        }
+      }
+    }
+    const prefix = res.isError ? 'MCP tool error: ' : '';
+    return prefix + (textParts.join('\n') || JSON.stringify(res));
+  }
+}
+
+interface McpRuntime {
+  servers: Array<{
+    name: string;
+    url: string;
+    reachable: boolean;
+    serverInfo?: unknown;
+    error?: string;
+    tools: McpDiscoveredTool[];
+  }>;
+  toolMap: Map<string, { client: StreamableHttpMcpClient; tool: McpDiscoveredTool }>;
+  catalogText: string;
+}
+
+async function buildMcpRuntime(descriptors: McpServerDescriptor[]): Promise<McpRuntime> {
+  const toolMap = new Map<string, { client: StreamableHttpMcpClient; tool: McpDiscoveredTool }>();
+  const servers: McpRuntime['servers'] = [];
+
+  for (const desc of descriptors) {
+    const v = validateMcpServerUrl(desc.url);
+    if (!v.ok) {
+      servers.push({ name: desc.name, url: desc.url, reachable: false, error: v.error, tools: [] });
+      continue;
+    }
+    const client = new StreamableHttpMcpClient(desc.name, v.url);
+    try {
+      const init = await client.initialize();
+      const rawTools = await client.listTools();
+      const discovered: McpDiscoveredTool[] = [];
+      for (const rt of rawTools) {
+        let qName = `${desc.name}__${rt.name}`;
+        let suffix = 2;
+        while (toolMap.has(qName)) {
+          qName = `${desc.name}__${rt.name}_${suffix++}`;
+        }
+        const entry: McpDiscoveredTool = {
+          qualifiedName: qName,
+          serverName: desc.name,
+          toolName: rt.name,
+          description: rt.description,
+          inputSchema: rt.inputSchema,
+        };
+        discovered.push(entry);
+        toolMap.set(qName, { client, tool: entry });
+      }
+      servers.push({
+        name: desc.name,
+        url: v.url,
+        reachable: true,
+        serverInfo: init.serverInfo,
+        tools: discovered,
+      });
+    } catch (err) {
+      servers.push({
+        name: desc.name,
+        url: v.url,
+        reachable: false,
+        error: err instanceof Error ? err.message : 'Failed connecting to MCP server',
+        tools: [],
+      });
+    }
+  }
+
+  const lines: string[] = [];
+  for (const s of servers) {
+    if (!s.reachable) continue;
+    lines.push(`- ${s.name} (${s.url}): ${s.tools.map((t) => t.qualifiedName).join(', ') || '0 tools'}`);
+  }
+  const catalogText = lines.join('\n').slice(0, 32000);
+  return { servers, toolMap, catalogText };
+}
+
+function findMcpToolsInRuntime(runtime: McpRuntime, query: string): string {
+  const q = query.trim().toLowerCase();
+  const matches = Array.from(runtime.toolMap.values())
+    .filter(({ tool }) => {
+      if (!q) return true;
+      return (
+        tool.qualifiedName.toLowerCase().includes(q) ||
+        tool.description.toLowerCase().includes(q) ||
+        tool.serverName.toLowerCase().includes(q)
+      );
+    })
+    .slice(0, 12);
+  if (matches.length === 0) {
+    return `No MCP tools matched "${query}". Available: ${Array.from(runtime.toolMap.keys()).join(', ') || 'none'}`;
+  }
+  return matches
+    .map(
+      ({ tool }) =>
+        `### ${tool.qualifiedName}\nServer: ${tool.serverName} | Tool: ${tool.toolName}\nDescription: ${
+          tool.description || 'none'
+        }\nSchema: ${JSON.stringify(tool.inputSchema)}`
+    )
+    .join('\n\n');
+}
+
 const HF_DATASET_REPO = 'google/physical-engineerings-last-exam';
 
 interface HfTreeEntry {
@@ -1422,6 +1773,7 @@ async function executeSandboxTool(
     spillSeqRef?: { current: number };
     onPinState?: (updates: Record<string, string>) => void;
     onImageRendered?: (label: string, dataUrl: string) => void;
+    mcpRuntime?: McpRuntime;
   }
 ): Promise<string> {
   const spillSeqRef = opts?.spillSeqRef || { current: 0 };
@@ -1795,6 +2147,37 @@ else:
         return formatOut(`exit ${exitLabel}\n${e.stdout || ''}${e.stderr || e.message || ''}`, 'run_python');
       }
     }
+    if (fnName === 'mcp_find') {
+      if (!opts?.mcpRuntime || opts.mcpRuntime.toolMap.size === 0) {
+        return 'No live MCP servers are connected in this session.';
+      }
+      return formatOut(findMcpToolsInRuntime(opts.mcpRuntime, String(args.query || '')), 'mcp_find');
+    }
+    if (fnName === 'mcp_call') {
+      if (!opts?.mcpRuntime || opts.mcpRuntime.toolMap.size === 0) {
+        return 'ERROR: No live MCP servers are connected in this session.';
+      }
+      const rawName = String(args.name || '').trim();
+      if (!rawName) return 'ERROR: mcp_call requires a tool name.';
+      const callArgs =
+        args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
+          ? (args.arguments as Record<string, unknown>)
+          : {};
+      let target = opts.mcpRuntime.toolMap.get(rawName);
+      if (!target) {
+        for (const entry of opts.mcpRuntime.toolMap.values()) {
+          if (entry.tool.toolName === rawName) {
+            target = entry;
+            break;
+          }
+        }
+      }
+      if (!target) {
+        return `ERROR: MCP tool "${rawName}" not found. Call mcp_find first.`;
+      }
+      const mcpResult = await target.client.callTool(target.tool.toolName, callArgs);
+      return formatOut(mcpResult, `mcp_${target.tool.qualifiedName}`);
+    }
     return `Unknown tool: ${fnName}`;
   } catch (toolErr) {
     return `Tool error: ${toolErr instanceof Error ? toolErr.message : String(toolErr)}`;
@@ -1810,6 +2193,7 @@ interface SandboxSession {
   testEntries: HfTestEntry[];
   initialSnapshots: Map<string, string>;
   scratchScripts: Set<string>;
+  mcpRuntime?: McpRuntime;
   createdAt: number;
 }
 
@@ -1954,6 +2338,67 @@ async function runApp() {
     });
   });
 
+  app.get('/api/vm/status', async (_req: Request, res: Response) => {
+    const checkCmd = async (bin: string, args: string[]): Promise<{ ok: boolean; output: string }> => {
+      try {
+        const { stdout, stderr } = await execFileAsync(bin, args, {
+          cwd: process.cwd(),
+          timeout: 3500,
+          maxBuffer: 256 * 1024,
+          shell: false,
+        });
+        return { ok: true, output: `${stdout}\n${stderr}`.trim().split('\n')[0] || 'ok' };
+      } catch (err: unknown) {
+        const e = err as { stderr?: string; message?: string };
+        return { ok: false, output: (e.stderr || e.message || 'not found').trim().split('\n')[0] };
+      }
+    };
+
+    const [pythonRes, uvRes, dockerVerRes, dockerInfoRes, gitRes] = await Promise.all([
+      checkCmd('python3', ['--version']),
+      checkCmd('uv', ['--version']),
+      checkCmd('docker', ['--version']),
+      checkCmd('docker', ['info', '--format', '{{.ServerVersion}}']),
+      checkCmd('git', ['--version']),
+    ]);
+
+    const plePresent = fs.existsSync(path.resolve(process.cwd(), 'ple', 'eval'));
+    const envMcps = parseEnvMcpServers();
+
+    res.json({
+      ok: true,
+      platform: os.platform(),
+      arch: os.arch(),
+      nodeVersion: process.version,
+      port: PORT,
+      python: pythonRes,
+      uv: uvRes,
+      dockerInstalled: dockerVerRes.ok,
+      dockerDaemonRunning: dockerInfoRes.ok,
+      dockerDetail: dockerInfoRes.ok ? `Docker ${dockerInfoRes.output}` : dockerVerRes.ok ? dockerInfoRes.output : dockerVerRes.output,
+      git: gitRes,
+      pleSubmodulePresent: plePresent,
+      envMcpServers: envMcps,
+    });
+  });
+
+  app.post('/api/mcp/probe', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const inputList = normalizeMcpServerInputs(body.servers);
+    const targets = inputList.length > 0 ? inputList : parseEnvMcpServers();
+    if (targets.length === 0) {
+      res.status(400).json({ error: 'Provide at least one enabled MCP server { name, url } to probe.' });
+      return;
+    }
+    const runtime = await buildMcpRuntime(targets);
+    res.json({
+      ok: true,
+      reachableCount: runtime.servers.filter((s) => s.reachable).length,
+      totalTools: runtime.toolMap.size,
+      servers: runtime.servers,
+    });
+  });
+
   interface NimTraceEntry {
     step: number;
     direction: string;
@@ -2006,6 +2451,7 @@ async function runApp() {
       maxTokens: number;
       fallbackOnOverload: boolean;
       standalone: boolean;
+      mcpServers: McpServerDescriptor[];
     }
   ) => {
     const {
@@ -2019,6 +2465,7 @@ async function runApp() {
       maxTokens,
       fallbackOnOverload,
       standalone,
+      mcpServers,
     } = params;
     let activeModelName = modelName;
     const triedModels: string[] = [modelName];
@@ -2143,14 +2590,22 @@ async function runApp() {
         // non-fatal probe fallback
       }
 
+      const mcpRuntime = mcpServers.length > 0 ? await buildMcpRuntime(mcpServers) : undefined;
+      const hasLiveMcp = Boolean(mcpRuntime && mcpRuntime.toolMap.size > 0);
+      const activeToolDefinitions = hasLiveMcp
+        ? [...TOOL_DEFINITIONS, ...MCP_TOOL_DEFINITIONS]
+        : TOOL_DEFINITIONS;
+
       const filesDirHint = hasFilesDir
         ? '\nWorkspace Mapping Note: Task input folders (e.g. Correspondence/, Contracts/, Commissioning/, Equipment/, Standards/) are located under `files/` in this workdir (e.g. `files/Correspondence/...`). Save `/filesystem/...` deliverables to relative `filesystem/...`.'
         : '';
-      const offlineMcpHint = hasMcpServers
+      const offlineMcpHint = hasLiveMcp
+        ? `\nLive VM MCP Servers Connected (use mcp_find and mcp_call):\n${mcpRuntime!.catalogText}`
+        : hasMcpServers
         ? '\nOffline Sandbox Note: Live Docker MCP services (such as OpenProject/Word at 127.0.0.1:8000/mcp/) are NOT running in this dataset-only web sandbox. Do NOT waste turns trying to start Docker or curl localhost:8000. Generate all required file deliverables directly via Python stdlib (zipfile/xml for .docx/.xlsx) and record any requested MCP action (e.g., an OpenProject work package) to `output/mcp_actions.json` or `output/openproject_work_package.md` while noting the offline MCP environment in your final answer.'
         : '';
 
-      const baseUserPrompt = `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nWorkspace folders (${streamed.workspaceFiles.length} files): ${dirSummary || 'none'}\nSample files: ${seededPreviewList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state) and offline execution.\n${capabilitySummary}\nTurn & Token Budget: ${job.maxTurns} turns max (up to 3M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial complete deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nHow to execute:\n- Phase 0 Triage: Target only the relevant files using bash/find and inspect_artifact (use inspect_artifact for PDFs/DOCX/XLSX/DXF; do not batch-read unrelated site folders), and call pin_state early to store governing requirements and deliverable paths in .ple_state/.\n- Verification: Write calculations via Python in bash, ensure zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), keep every deliverable as a regular non-symlink file, and finish with a concise summary naming each deliverable path.`;
+      const baseUserPrompt = `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nWorkspace folders (${streamed.workspaceFiles.length} files): ${dirSummary || 'none'}\nSample files: ${seededPreviewList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state${hasLiveMcp ? ', mcp_find, mcp_call' : ''}) and offline execution.\n${capabilitySummary}\nTurn & Token Budget: ${job.maxTurns} turns max (up to 3M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial complete deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nHow to execute:\n- Phase 0 Triage: Target only the relevant files using bash/find and inspect_artifact (use inspect_artifact for PDFs/DOCX/XLSX/DXF; do not batch-read unrelated site folders), and call pin_state early to store governing requirements and deliverable paths in .ple_state/.\n- Verification: Write calculations via Python in bash, ensure zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), keep every deliverable as a regular non-symlink file, and finish with a concise summary naming each deliverable path.`;
 
       const rebuildPinnedUserMessage = () => {
         if (messages.length < 2) return;
@@ -2427,7 +2882,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
             temperature: 0.2,
           };
           if (toolChoice === 'auto') {
-            payload.tools = TOOL_DEFINITIONS;
+            payload.tools = activeToolDefinitions;
           }
           const resp = await callNimWithRetry(payload, attemptsForCall);
           if (resp.ok) {
@@ -2489,7 +2944,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
           {
             model: activeModelName,
             messages: msgs,
-            ...(toolChoice === 'auto' ? { tools: TOOL_DEFINITIONS } : {}),
+            ...(toolChoice === 'auto' ? { tools: activeToolDefinitions } : {}),
             [outputParam]: outBudget,
             temperature: 0.2,
           },
@@ -2529,6 +2984,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
 
           let toolOutput = await executeSandboxTool(tempWorkdir, fnName, args, scratchScripts, {
             spillSeqRef,
+            mcpRuntime,
             onPinState: (updates) => {
               Object.assign(pinnedState, updates);
               rebuildPinnedUserMessage();
@@ -3212,6 +3668,8 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
     const maxTokens = Math.min(Math.max(Number(body.maxTokens) || 8192, 512), 16384);
     const maxTurns = Math.min(Math.max(Math.round(Number(body.maxTurns) || DEFAULT_MAX_TURNS), 1), 120);
     const fallbackOnOverload = body.fallbackOnOverload !== false;
+    const requestedMcps = normalizeMcpServerInputs(body.mcpServers);
+    const mcpServers = requestedMcps.length > 0 ? requestedMcps : parseEnvMcpServers();
 
     return {
       apiKey,
@@ -3225,6 +3683,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       maxTurns,
       fallbackOnOverload,
       standalone,
+      mcpServers,
     };
   };
 
@@ -3358,6 +3817,12 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         seededList.push('extra_spec.txt');
       }
 
+      const requestedMcps = normalizeMcpServerInputs(body.mcpServers);
+      const mcpServers = requestedMcps.length > 0 ? requestedMcps : parseEnvMcpServers();
+      const mcpRuntime = mcpServers.length > 0 ? await buildMcpRuntime(mcpServers) : undefined;
+      const hasLiveMcp = Boolean(mcpRuntime && mcpRuntime.toolMap.size > 0);
+      const sessionTools = hasLiveMcp ? [...TOOL_DEFINITIONS, ...MCP_TOOL_DEFINITIONS] : TOOL_DEFINITIONS;
+
       const sessionId = crypto.randomUUID();
       sandboxSessions.set(sessionId, {
         id: sessionId,
@@ -3368,6 +3833,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         testEntries: streamed.testEntries,
         initialSnapshots: snapshotDirectory(workdir),
         scratchScripts: new Set<string>(),
+        mcpRuntime,
         createdAt: Date.now(),
       });
 
@@ -3378,7 +3844,9 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         instruction: streamedInstruction,
         seedFiles: seededList,
         skippedFiles: streamedSkippedWorkspaceFiles,
-        toolDefinitions: TOOL_DEFINITIONS,
+        toolDefinitions: sessionTools,
+        liveMcpCatalog: hasLiveMcp ? mcpRuntime!.catalogText : '',
+        mcpServers: mcpRuntime?.servers || [],
       });
     } catch (err) {
       fs.rmSync(workdir, { recursive: true, force: true });
@@ -3405,7 +3873,9 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         ? (body.arguments as Record<string, unknown>)
         : {};
 
-    const output = await executeSandboxTool(session.workdir, fnName, args, session.scratchScripts);
+    const output = await executeSandboxTool(session.workdir, fnName, args, session.scratchScripts, {
+      mcpRuntime: session.mcpRuntime,
+    });
     const currentFiles: Array<{ path: string; size: number; content: string; isDeliverable?: boolean }> = [];
     collectFilesRecursive(session.workdir, session.workdir, currentFiles, session.initialSnapshots, session.scratchScripts);
     const hasDeliverable = currentFiles.some((f) => Boolean(f.isDeliverable));

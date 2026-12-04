@@ -2,7 +2,7 @@ import { AlertTriangle, Check, Copy, Download, FileText, Play, RefreshCw } from 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LLAMA_MODEL_SPECS, PROVIDER_PRESETS } from '../engine/presets';
 import { OFFLINE_29_DEV_TASKS } from '../engine/writeupData';
-import { FailureCategory, SubmissionConfig } from '../types/ple';
+import { FailureCategory, SubmissionConfig, VmMcpServerConfig } from '../types/ple';
 
 const FAILURE_CATEGORIES: FailureCategory[] = [
   'None',
@@ -38,6 +38,21 @@ interface NimStatusResponse {
   configured: boolean;
   endpoint: string;
   datasetRepo?: string;
+}
+
+interface McpProbeServerResult {
+  name: string;
+  url: string;
+  reachable: boolean;
+  error?: string;
+  tools: Array<{ toolName?: string; qualifiedName?: string; name?: string; description: string }>;
+}
+
+interface McpProbeResponse {
+  ok: boolean;
+  reachableCount: number;
+  totalTools: number;
+  servers: McpProbeServerResult[];
 }
 
 interface GradingCriterionResult {
@@ -176,6 +191,15 @@ export function ArtifactTestView({
   const [copiedFile, setCopiedFile] = useState<boolean>(false);
   const [savedToTracker, setSavedToTracker] = useState<boolean>(false);
   const [fallbackOnOverload, setFallbackOnOverload] = useState<boolean>(true);
+  const [mcpServers, setMcpServers] = useState<VmMcpServerConfig[]>(() =>
+    config.vmMcpServers && config.vmMcpServers.length > 0
+      ? config.vmMcpServers
+      : [{ id: 'vm-tools', name: 'vm-tools', url: 'http://127.0.0.1:8000/mcp/', enabled: false }]
+  );
+  const [envMcpServers, setEnvMcpServers] = useState<Array<{ name: string; url: string }>>([]);
+  const [probingMcp, setProbingMcp] = useState<boolean>(false);
+  const [mcpProbeError, setMcpProbeError] = useState<string | null>(null);
+  const [mcpProbeResult, setMcpProbeResult] = useState<McpProbeResponse | null>(null);
 
   const previewSeqRef = useRef<number>(0);
 
@@ -245,7 +269,11 @@ export function ArtifactTestView({
     setLoadingStatus(true);
     setStatusError(null);
     try {
-      const [nimResp, hfResp] = await Promise.all([fetch('/api/nim/status'), fetch('/api/hf/status')]);
+      const [nimResp, hfResp, vmResp] = await Promise.all([
+        fetch('/api/nim/status'),
+        fetch('/api/hf/status'),
+        fetch('/api/vm/status'),
+      ]);
       if (!nimResp.ok) {
         throw new Error(`Status check failed (${nimResp.status})`);
       }
@@ -255,12 +283,52 @@ export function ArtifactTestView({
         const hfData = await safeReadJson<{ configured?: boolean }>(hfResp, 'HF status');
         setHfConfigured(Boolean(hfData.configured));
       }
+      if (vmResp.ok) {
+        const vmData = await safeReadJson<{ envMcpServers?: Array<{ name: string; url: string }> }>(
+          vmResp,
+          'VM status'
+        );
+        setEnvMcpServers(Array.isArray(vmData.envMcpServers) ? vmData.envMcpServers : []);
+      }
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Unable to reach test backend.');
     } finally {
       setLoadingStatus(false);
     }
   }, []);
+
+  const getActiveMcpPayload = () =>
+    mcpServers
+      .filter((s) => s.enabled && s.name.trim() && s.url.trim())
+      .map((s) => ({ name: s.name.trim(), url: s.url.trim(), enabled: true }));
+
+  const handleProbeMcp = async () => {
+    setProbingMcp(true);
+    setMcpProbeError(null);
+    try {
+      const active = getActiveMcpPayload();
+      const targets =
+        active.length > 0
+          ? active
+          : mcpServers
+              .filter((s) => s.name.trim() && s.url.trim())
+              .map((s) => ({ name: s.name.trim(), url: s.url.trim(), enabled: true }));
+      const resp = await fetch('/api/mcp/probe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ servers: targets }),
+      });
+      const data = await safeReadJson<McpProbeResponse & { error?: string }>(resp, 'MCP probe');
+      if (!resp.ok) {
+        throw new Error(data.error || `MCP probe failed (HTTP ${resp.status})`);
+      }
+      setMcpProbeResult(data);
+    } catch (err) {
+      setMcpProbeError(err instanceof Error ? err.message : 'Failed probing MCP servers.');
+    } finally {
+      setProbingMcp(false);
+    }
+  };
 
   useEffect(() => {
     fetchStatus();
@@ -299,6 +367,7 @@ export function ArtifactTestView({
           harnessNote: config.harnessNote,
           maxTokens: Math.min(Math.max(config.maxTokens, 8192), 16384),
           fallbackOnOverload,
+          mcpServers: getActiveMcpPayload(),
         }),
       });
       const startData = await safeReadJson<{ ok?: boolean; jobId?: string; maxTurns?: number; error?: string }>(
@@ -430,6 +499,7 @@ export function ArtifactTestView({
         body: JSON.stringify({
           taskId: selectedTaskId,
           starterSpec,
+          mcpServers: getActiveMcpPayload(),
         }),
       });
       const sessionData = await safeReadJson<{
@@ -439,6 +509,7 @@ export function ArtifactTestView({
         seedFiles?: string[];
         skippedFiles?: Array<{ path: string; reason: string }>;
         toolDefinitions?: unknown;
+        liveMcpCatalog?: string;
       }>(sessionResp, 'Sandbox session');
       if (!sessionResp.ok || !sessionData.sessionId) {
         throw new Error(sessionData.error || 'Failed to initialize isolated sandbox session.');
@@ -478,10 +549,14 @@ export function ArtifactTestView({
         /openproject|mcp_servers/i.test(effectiveInstruction) ||
         seedFilesArr.some((f) => f.startsWith('tools/.apps_data/'));
 
+      const liveMcpCatalog =
+        typeof sessionData.liveMcpCatalog === 'string' ? sessionData.liveMcpCatalog.trim() : '';
       const filesDirHint = hasFilesDir
         ? '\nWorkspace Mapping Note: Task input folders (e.g. Correspondence/, Contracts/, Commissioning/, Equipment/, Standards/) are located under `files/` in this workdir. Save `/filesystem/...` deliverables to relative `filesystem/...`.'
         : '';
-      const offlineMcpHint = hasMcpHints
+      const offlineMcpHint = liveMcpCatalog
+        ? `\nLive VM Streamable HTTP MCP Servers Connected (discover schemas via mcp_find, invoke via mcp_call):\n${liveMcpCatalog}`
+        : hasMcpHints
         ? '\nOffline Sandbox Note: Live Docker MCP services (such as OpenProject/Word at 127.0.0.1:8000/mcp/) are NOT running in this dataset-only sandbox. Do NOT waste turns trying to start Docker or curl localhost:8000. Generate file deliverables directly via Python stdlib (zipfile/xml for .docx/.xlsx) and write any MCP payload to `output/mcp_actions.json`.'
         : '';
 
@@ -493,7 +568,7 @@ export function ArtifactTestView({
         { role: 'system', content: sysPrompt },
         {
           role: 'user',
-          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files (${seedFilesArr.length}): ${seededList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state) and Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and use inspect_artifact for PDFs).\nTurn & Token Budget: ${maxTurns} turns max (up to 3M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools, verify calculations in code, write EVERY requested deliverable file to disk, and finish with a concise summary naming each deliverable path.`,
+          content: `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nSeeded workspace files (${seedFilesArr.length}): ${seededList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state${liveMcpCatalog ? ', mcp_find, mcp_call' : ''}) and Python 3.11 standard library ONLY (no internet, no pip/apt, no pandas/openpyxl — parse .xlsx via zipfile + xml.etree.ElementTree and use inspect_artifact for PDFs).\nTurn & Token Budget: ${maxTurns} turns max (up to 3M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nUse the provided tools, verify calculations in code, write EVERY requested deliverable file to disk, and finish with a concise summary naming each deliverable path.`,
         },
       ];
 
@@ -1410,6 +1485,129 @@ export function ArtifactTestView({
               className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-amber-500 leading-relaxed"
             />
           </div>
+        </div>
+
+        <div className="mt-4 bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <div className="text-xs font-semibold text-slate-100">
+                VM Streamable HTTP MCP Servers (Optional Live Tool Proxy)
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Enable local VM MCP servers (such as <span className="font-mono">python3 local_orch/vm_mcp_server.py</span> on <span className="font-mono">http://127.0.0.1:8000/mcp/</span>) to wire live <span className="font-mono">mcp_find</span> and <span className="font-mono">mcp_call</span> tools into tests.
+                {envMcpServers.length > 0 && (
+                  <span className="text-emerald-400 font-mono ml-1.5">
+                    · {envMcpServers.length} env endpoint(s) detected
+                  </span>
+                )}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleProbeMcp()}
+                disabled={probingMcp}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-100 rounded whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`w-3 h-3 ${probingMcp ? 'animate-spin' : ''}`} />
+                <span>{probingMcp ? 'Probing...' : 'Probe MCP Tools'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setMcpServers((prev) => [
+                    ...prev,
+                    {
+                      id: `mcp-${Date.now()}`,
+                      name: `vm-mcp-${prev.length + 1}`,
+                      url: `http://127.0.0.1:${8000 + prev.length}/mcp/`,
+                      enabled: true,
+                    },
+                  ])
+                }
+                className="px-2.5 py-1.5 text-[11px] font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-amber-300 rounded whitespace-nowrap shrink-0"
+              >
+                + Add MCP
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {mcpServers.map((srv) => (
+              <div key={srv.id} className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <label className="inline-flex items-center gap-2 text-xs text-slate-300 shrink-0 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={srv.enabled}
+                    onChange={(e) =>
+                      setMcpServers((prev) =>
+                        prev.map((item) => (item.id === srv.id ? { ...item, enabled: e.target.checked } : item))
+                      )
+                    }
+                    className="accent-amber-500 rounded"
+                  />
+                  <span className="text-[11px] text-slate-400">Enable</span>
+                </label>
+                <input
+                  type="text"
+                  aria-label="Test MCP server name"
+                  value={srv.name}
+                  onChange={(e) =>
+                    setMcpServers((prev) =>
+                      prev.map((item) => (item.id === srv.id ? { ...item, name: e.target.value } : item))
+                    )
+                  }
+                  placeholder="vm-tools"
+                  className="sm:w-36 px-2.5 py-1.5 text-xs font-mono bg-[#111A2B] border border-slate-700/80 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+                />
+                <input
+                  type="text"
+                  aria-label="Test MCP server Streamable HTTP URL"
+                  value={srv.url}
+                  onChange={(e) =>
+                    setMcpServers((prev) =>
+                      prev.map((item) => (item.id === srv.id ? { ...item, url: e.target.value } : item))
+                    )
+                  }
+                  placeholder="http://127.0.0.1:8000/mcp/"
+                  className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-[#111A2B] border border-slate-700/80 rounded text-slate-100 focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setMcpServers((prev) => prev.filter((item) => item.id !== srv.id))}
+                  className="px-2 py-1.5 text-[11px] text-slate-400 hover:text-red-300 border border-slate-800 hover:border-red-500/40 rounded whitespace-nowrap shrink-0"
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {mcpProbeError && (
+            <div className="text-[11px] font-mono text-red-300">{mcpProbeError}</div>
+          )}
+
+          {mcpProbeResult && (
+            <div className="pt-2 border-t border-slate-800/80 space-y-1.5 text-[11px] font-mono">
+              <div className="text-slate-300">
+                Probe result:{' '}
+                <span className={mcpProbeResult.reachableCount > 0 ? 'text-emerald-400' : 'text-amber-300'}>
+                  {mcpProbeResult.reachableCount}/{mcpProbeResult.servers.length} reachable · {mcpProbeResult.totalTools} tool(s)
+                </span>
+              </div>
+              {mcpProbeResult.servers.map((srv) => (
+                <div key={`${srv.name}-${srv.url}`} className="text-slate-400">
+                  <span className={srv.reachable ? 'text-emerald-400' : 'text-red-400'}>
+                    [{srv.reachable ? 'OK' : 'UNREACHABLE'}]
+                  </span>{' '}
+                  <span className="text-slate-200">{srv.name}</span> ({srv.url}){' '}
+                  {srv.reachable
+                    ? `→ tools: ${srv.tools.map((t) => t.toolName || t.name || t.qualifiedName || 'tool').join(', ') || 'none'}`
+                    : `→ ${srv.error || 'connection failed'}`}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         </>
