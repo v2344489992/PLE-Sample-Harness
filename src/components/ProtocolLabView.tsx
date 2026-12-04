@@ -52,19 +52,19 @@ export function ProtocolLabView({ config }: ProtocolLabViewProps) {
 
   return (
     <div className="max-w-6xl mx-auto px-5 py-7 lg:px-8">
-      <div className="mb-6 border-b border-slate-800/80 pb-5 flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
-        <div>
+      <div className="mb-6 border-b border-slate-800/80 pb-5 flex flex-col xl:flex-row xl:items-end xl:justify-between gap-4">
+        <div className="min-w-0 max-w-2xl">
           <h1 className="text-2xl font-bold tracking-tight text-slate-100">
             PLE WebSocket Protocol v1 Lab
           </h1>
-          <p className="text-sm text-slate-400 mt-1.5">
+          <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
             Step through the exact JSON message sequence exchanged between Harbor / <span className="font-mono text-slate-200">mock_eval.py</span> and{' '}
             <span className="font-mono text-slate-200">serve.py</span>.
           </p>
         </div>
 
         {/* Scenario Switcher */}
-        <div className="inline-flex flex-wrap p-1 bg-[#111A2B] border border-slate-800 rounded-md gap-1 shrink-0">
+        <div className="inline-flex flex-wrap p-1 bg-[#111A2B] border border-slate-800 rounded-md gap-1 shrink-0 self-start xl:self-auto">
           {SCENARIOS.map((sc) => (
             <button
               key={sc.id}
@@ -209,7 +209,7 @@ export function ProtocolLabView({ config }: ProtocolLabViewProps) {
           {activeFrame && (
             <>
               <div className="bg-[#111A2B] px-5 py-4 border-b border-slate-800/80 flex items-start justify-between gap-4">
-                <div>
+                <div className="min-w-0">
                   <div className="text-[11px] font-mono text-amber-400">
                     {activeFrame.direction === 'orchestrator->harness'
                       ? 'Orchestrator → Harness (serve.py)'

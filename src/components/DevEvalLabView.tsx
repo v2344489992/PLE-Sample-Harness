@@ -295,18 +295,18 @@ export function DevEvalLabView({
 
   return (
     <div className="max-w-6xl mx-auto px-5 py-7 lg:px-8">
-      <div className="mb-6 border-b border-slate-800/80 pb-5 flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
-        <div>
+      <div className="mb-6 border-b border-slate-800/80 pb-5 flex flex-col xl:flex-row xl:items-end xl:justify-between gap-4">
+        <div className="min-w-0 max-w-2xl">
           <h1 className="text-2xl font-bold tracking-tight text-slate-100">
             Dev Suite &amp; Evaluation Lab
           </h1>
-          <p className="text-sm text-slate-400 mt-1.5">
+          <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
             Test 1 task first on NVIDIA NIM or Docker (<span className="font-mono text-slate-200">--tasks &lt;id&gt;</span>), sync the 29 public dev tasks from GitHub, and import local <span className="font-mono text-slate-200">artifacts/</span>.
           </p>
         </div>
 
         {/* Sub-tab Switcher */}
-        <div className="inline-flex p-1 bg-[#111A2B] border border-slate-800 rounded-md gap-1 shrink-0">
+        <div className="inline-flex flex-wrap p-1 bg-[#111A2B] border border-slate-800 rounded-md gap-1 shrink-0 self-start xl:self-auto">
           {(
             [
               ['tasks', `29 Dev Tasks (${usableCount}/${tasks.length})`],
@@ -334,18 +334,18 @@ export function DevEvalLabView({
         <div className="space-y-6">
           {/* 1-Task-First Spotlight */}
           <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-5">
-            <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+            <div className="flex flex-col gap-4">
               <div className="space-y-1">
                 <div className="text-xs font-semibold text-amber-400">
                   Single-Task-First Workflow
                 </div>
-                <p className="text-xs text-slate-300">
+                <p className="text-xs text-slate-300 leading-relaxed">
                   Verify one task completely before launching a full 29-task Docker sweep. Active focus:{' '}
                   <span className="font-mono text-slate-100 font-semibold">{focusTaskId}</span>
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {

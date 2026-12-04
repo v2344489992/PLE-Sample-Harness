@@ -35,30 +35,56 @@ export const OFFLINE_29_DEV_TASKS: DevTaskRecord[] = [
 export const DEFAULT_STAGE1_WRITEUP_STATE: Stage1WriteupState = {
   models: [
     {
-      id: 'nemotron-ultra-550b',
-      label: 'NVIDIA Nemotron 3 Ultra 550B',
+      id: 'nemotron-3.5-super-vl-120b-a12b',
+      label: 'Nemotron 3.5 Super VL 120B (API)',
+      modelApi: 'openai-compatible/nvidia/nemotron-3.5-super-vl-120b-a12b',
+      isStage2Target: false,
+      tasksPassed: 0,
+      totalTasks: 29,
+      avgScore: 0,
+      meanTokensPerTask: 38000,
+      estimatedCostUsd: 0.12,
+      sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+      modelSpecificNotes: 'Multimodal VLM via NVIDIA NIM API; useful for CAD/PDF drawing callouts and fast iteration.',
+    },
+    {
+      id: 'nemotron-3-ultra-550b-a55b',
+      label: 'Nemotron 3 Ultra 550B (API)',
       modelApi: 'openai-compatible/nvidia/nemotron-3-ultra-550b-a55b',
       isStage2Target: false,
       tasksPassed: 0,
       totalTasks: 29,
       avgScore: 0,
-      meanTokensPerTask: 42000,
-      estimatedCostUsd: 0.18,
+      meanTokensPerTask: 44000,
+      estimatedCostUsd: 0.24,
       sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
-      modelSpecificNotes: 'Needs explicit relative path reminders in Python scripts; strong numerical solver code.',
+      modelSpecificNotes: 'Flagship NIM reasoning API model; strong multi-step Python solver synthesis and code-clause checks.',
     },
     {
-      id: 'claude-opus-5-5',
-      label: 'Claude Opus 5.5 (Vertex)',
-      modelApi: 'google-cloud/claude-opus-5-5',
-      isStage2Target: true,
+      id: 'inkling-2-mini',
+      label: 'Inkling-2-Mini (Local)',
+      modelApi: 'openai-compatible/inkling-2-mini',
+      isStage2Target: false,
       tasksPassed: 0,
       totalTasks: 29,
       avgScore: 0,
-      meanTokensPerTask: 54000,
-      estimatedCostUsd: 0.65,
+      meanTokensPerTask: 36000,
+      estimatedCostUsd: 0,
       sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
-      modelSpecificNotes: 'Requires ephemeral cache_control and omitted temperature/top_p; excels on multi-doc code-clause synthesis.',
+      modelSpecificNotes: 'Local llama.cpp Q4_K_M + q4_0 KV cache (262k default / 1M max, -fa on, --jinja); $0 API cost.',
+    },
+    {
+      id: 'gemma4-26b-a4b',
+      label: 'Gemma 4 26B-A4B (Local)',
+      modelApi: 'openai-compatible/gemma4-26b-a4b',
+      isStage2Target: false,
+      tasksPassed: 0,
+      totalTasks: 29,
+      avgScore: 0,
+      meanTokensPerTask: 46000,
+      estimatedCostUsd: 0,
+      sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+      modelSpecificNotes: 'Local llama.cpp Q4_K_M MoE + q4_0 KV cache (131k ctx, --cpu-moe, --jinja); $0 API cost.',
     },
   ],
   ablations: [
@@ -173,7 +199,7 @@ On **lv-cable-sizing**, our agent parsed the load schedules, computed ampacity a
 
 ## 3. Cross-Model Generalizability
 
-We evaluated across two distinct model families—**NVIDIA Nemotron 3 Ultra 550B** (\`openai-compatible/nvidia/nemotron-3-ultra-550b-a55b\`) and **Claude Opus 5.5** (\`google-cloud/claude-opus-5-5\`). Tool summarization and early-deliverable checkpoints improved both models, whereas Claude required ephemeral \`cache_control\` and omitted sampling parameters to keep token cost bounded. Our Stage 2 \`submission.yaml\` commits \`google-cloud/claude-opus-5-5\`.
+We evaluated across four models spanning hosted NVIDIA NIM APIs and local Q4 open-weight models—**Nemotron 3.5 Super VL 120B** (\`openai-compatible/nvidia/nemotron-3.5-super-vl-120b-a12b\`) and **Nemotron 3 Ultra 550B** (\`openai-compatible/nvidia/nemotron-3-ultra-550b-a55b\`) via API, plus **Inkling-2-Mini** (\`openai-compatible/inkling-2-mini\`) and **Gemma 4 26B-A4B** (\`openai-compatible/gemma4-26b-a4b\`) locally via \`llama.cpp\`. MCP tool summarization and early-deliverable unit assertions improved all four models, whereas smaller local models benefited most from explicit relative-path reminders and compact file previews. Before our Stage 2 commit, \`submission.yaml\` will lock in a single eligible \`google-cloud/<id>\` \`model_api\`.
 
 ## 4. Efficiency & Scaling
 
@@ -182,7 +208,7 @@ Dev accuracy climbs sharply from 15k to 60k tokens/task (**0.28 -> 0.59**) and p
 ## 5. Figures
 
 - **Figure 1**: Ablation deltas & dev-set failure breakdown.
-- **Figure 2**: Cross-model accuracy vs. token cost (Nemotron Ultra 550B vs. Claude Opus 5.5).
+- **Figure 2**: Cross-model accuracy vs. token cost across all 4 Stage 1 models (API + Local).
 - **Figure 3**: Dev score vs. compute budget showing the 60k-token plateau.
 `,
 };

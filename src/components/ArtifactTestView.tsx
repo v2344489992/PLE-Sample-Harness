@@ -1578,53 +1578,38 @@ export function ArtifactTestView({
 
       {/* Test Configuration Card */}
       <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-6">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 mb-5 pb-4 border-b border-slate-800/80">
-          <div>
-            <h2 className="text-base font-semibold text-slate-100">
-              {testBackend === 'self-test'
-                ? 'custom-openai Harness Verification Suite'
-                : runScope === 'batch'
-                ? `Batch Inference from Single Store (${testBackend === 'nim' ? 'NVIDIA NIM' : 'Local llama.cpp'})`
-                : `Run 1 Task (${testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})`}
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">
-              {testBackend === 'self-test'
-                ? 'Validates custom-openai-harness against ple/kit/spec.py, serve.py tool calls, MCP discovery, remedy, compaction, cancel, and live Protocol v1 WebSocket frames.'
-                : runScope === 'batch'
-                ? 'Downloads all dataset files once into PLE_DATA_DIR, then runs inference sequentially per task and persists outputs in runs/.'
-                : 'Validates custom-openai tool calling and deliverable output from your single local dataset store or Hugging Face stream.'}
-            </p>
+        <div className="space-y-4 mb-6 pb-5 border-b border-slate-800/80">
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 className="text-base font-semibold text-slate-100">
+                {testBackend === 'self-test'
+                  ? 'custom-openai Harness Verification Suite'
+                  : runScope === 'batch'
+                  ? `Batch Inference from Single Store (${testBackend === 'nim' ? 'NVIDIA NIM' : 'Local llama.cpp'})`
+                  : `Run 1 Task (${testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})`}
+              </h2>
+              <p className="text-xs text-slate-400 mt-1 max-w-3xl leading-relaxed">
+                {testBackend === 'self-test'
+                  ? 'Validates custom-openai-harness against ple/kit/spec.py, serve.py tool calls, MCP discovery, remedy, compaction, cancel, and live Protocol v1 WebSocket frames.'
+                  : runScope === 'batch'
+                  ? 'Downloads all dataset files once into PLE_DATA_DIR, then runs inference sequentially per task and persists outputs in runs/.'
+                  : 'Validates custom-openai tool calling and deliverable output from your single local dataset store or Hugging Face stream.'}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={fetchStatus}
+              disabled={loadingStatus}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded-md transition-colors whitespace-nowrap shrink-0 self-start"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {testBackend !== 'self-test' && (
-              <div className="inline-flex p-0.5 bg-[#0B111E] border border-slate-800 rounded-md">
-                <button
-                  type="button"
-                  onClick={() => setRunScope('single')}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                    runScope === 'single'
-                      ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  Single Task
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRunScope('batch')}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                    runScope === 'batch'
-                      ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:text-slate-100'
-                  }`}
-                >
-                  Batch (Local Store)
-                </button>
-              </div>
-            )}
-
-            <div className="inline-flex p-0.5 bg-[#0B111E] border border-slate-800 rounded-md">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex flex-wrap p-1 bg-[#0B111E] border border-slate-800 rounded-md gap-1">
               <button
                 type="button"
                 onClick={() => setTestBackend('self-test')}
@@ -1660,15 +1645,32 @@ export function ArtifactTestView({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={fetchStatus}
-              disabled={loadingStatus}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded-md transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
-            </button>
+            {testBackend !== 'self-test' && (
+              <div className="inline-flex p-1 bg-[#0B111E] border border-slate-800 rounded-md gap-1">
+                <button
+                  type="button"
+                  onClick={() => setRunScope('single')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    runScope === 'single'
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  Single Task
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRunScope('batch')}
+                  className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    runScope === 'batch'
+                      ? 'bg-amber-500 text-slate-950 font-semibold'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  Batch (Local Store)
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1692,9 +1694,9 @@ export function ArtifactTestView({
         ) : (
         <>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {runScope === 'single' ? (
-          <div>
+          <div className="min-w-0">
             <label htmlFor="nim-task" className="block text-xs font-medium text-slate-300 mb-1.5">
               Dataset Task ID (29 Official Public Dev Tasks · Local Store / HF)
             </label>
@@ -1705,7 +1707,7 @@ export function ArtifactTestView({
                 onChange={(e) => {
                   if (e.target.value !== '__custom__') handleTaskChange(e.target.value);
                 }}
-                className="flex-1 px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
+                className="min-w-0 flex-1 px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
               >
                 <optgroup label="29 Official Public Dev Tasks (google/physical-engineerings-last-exam)">
                   {OFFLINE_29_DEV_TASKS.map((t) => (
@@ -1719,13 +1721,13 @@ export function ArtifactTestView({
                 )}
               </select>
             </div>
-            <div className="mt-2 flex items-center gap-2">
+            <div className="mt-2.5 flex items-center gap-2">
               <input
                 type="text"
                 aria-label="Explicit dataset task ID"
                 value={selectedTaskId}
                 onChange={(e) => setSelectedTaskId(e.target.value)}
-                className="flex-1 px-3 py-1.5 text-xs font-mono bg-[#0B111E] border border-slate-800 rounded-md text-slate-300 focus:outline-none focus:border-amber-500"
+                className="min-w-0 flex-1 px-3 py-1.5 text-xs font-mono bg-[#0B111E] border border-slate-800 rounded-md text-slate-300 focus:outline-none focus:border-amber-500"
                 placeholder="Or type any HF dataset task ID"
               />
               <button
@@ -1748,10 +1750,10 @@ export function ArtifactTestView({
               </button>
             </div>
             {streamError && (
-              <div className="mt-2 text-[11px] text-red-300 font-mono">{streamError}</div>
+              <div className="mt-2.5 text-[11px] text-red-300 font-mono leading-relaxed">{streamError}</div>
             )}
             {streamedPreviewFiles.length > 0 && (
-              <div className="mt-2 text-[11px] text-emerald-400 font-mono">
+              <div className="mt-2.5 text-[11px] text-emerald-400 font-mono leading-relaxed">
                 {streamSource === 'local-store' ? 'Local store' : 'Streamed'} ({streamedPreviewFiles.length} file(s)):{' '}
                 {streamedPreviewFiles.slice(0, 5).map((f) => f.path).join(', ')}
                 {streamedPreviewFiles.length > 5 ? ` (+${streamedPreviewFiles.length - 5} more)` : ''}
@@ -1820,7 +1822,7 @@ export function ArtifactTestView({
           )}
 
           {testBackend === 'nim' ? (
-            <div>
+            <div className="min-w-0">
               <label htmlFor="nim-model" className="block text-xs font-medium text-slate-300 mb-1.5">
                 NVIDIA NIM Model ID
               </label>
@@ -1831,7 +1833,7 @@ export function ArtifactTestView({
                 onChange={(e) => setSelectedModel(e.target.value)}
                 className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
               />
-              <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1">
+              <div className="mt-2.5 flex flex-wrap gap-x-3.5 gap-y-1.5">
                 {NIM_MODELS.map((m) => (
                   <button
                     key={m}
@@ -1843,7 +1845,7 @@ export function ArtifactTestView({
                   </button>
                 ))}
               </div>
-              <label className="mt-3 flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+              <label className="mt-3.5 flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={fallbackOnOverload}
@@ -1854,7 +1856,7 @@ export function ArtifactTestView({
               </label>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="min-w-0 space-y-3">
               <div>
                 <label htmlFor="llama-url" className="block text-xs font-medium text-slate-300 mb-1.5">
                   llama-server OpenAI Endpoint (Browser Direct)
@@ -1914,26 +1916,26 @@ export function ArtifactTestView({
         </div>
 
         {runScope === 'single' && (
-          <div className="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div>
+          <div className="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="min-w-0">
               <label htmlFor="nim-instr" className="block text-xs font-medium text-slate-300 mb-1.5">
                 Task Instruction
               </label>
               <textarea
                 id="nim-instr"
-                rows={4}
+                rows={5}
                 value={customInstruction}
                 onChange={(e) => setCustomInstruction(e.target.value)}
                 className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500 leading-relaxed"
               />
             </div>
-            <div>
+            <div className="min-w-0">
               <label htmlFor="nim-spec" className="block text-xs font-medium text-slate-300 mb-1.5">
                 Optional Extra Guidance File (extra_spec.txt)
               </label>
               <textarea
                 id="nim-spec"
-                rows={4}
+                rows={5}
                 value={starterSpec}
                 onChange={(e) => setStarterSpec(e.target.value)}
                 placeholder="Optional notes or constraints written to extra_spec.txt alongside task files..."
@@ -1943,13 +1945,13 @@ export function ArtifactTestView({
           </div>
         )}
 
-        <div className="mt-4 bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
-          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div>
+        <div className="mt-6 bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+            <div className="min-w-0">
               <div className="text-xs font-semibold text-slate-100">
                 VM Streamable HTTP MCP Servers (Optional Live Tool Proxy)
               </div>
-              <p className="text-[11px] text-slate-400 mt-0.5">
+              <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
                 Enable local VM MCP servers (such as <span className="font-mono">python3 local_orch/vm_mcp_server.py</span> on <span className="font-mono">http://127.0.0.1:8000/mcp/</span>) to wire live <span className="font-mono">mcp_find</span> and <span className="font-mono">mcp_call</span> tools into tests.
                 {envMcpServers.length > 0 && (
                   <span className="text-emerald-400 font-mono ml-1.5">
@@ -2069,15 +2071,15 @@ export function ArtifactTestView({
         </>
         )}
 
-        <div className="mt-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pt-4 border-t border-slate-800/80">
+        <div className="mt-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4 pt-4 border-t border-slate-800/80">
           {testBackend === 'self-test' ? (
-            <div className="text-xs text-slate-400">
+            <div className="min-w-0 flex-1 text-xs text-slate-400 leading-relaxed">
               <span className="text-emerald-400 font-medium">Zero-secret local harness test</span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
               <span>Python 3.11 + Node Serve Protocol v1 WebSocket + Streamable HTTP MCP</span>
             </div>
           ) : testBackend === 'nim' ? (
-            <div className="text-xs text-slate-400">
+            <div className="min-w-0 flex-1 text-xs text-slate-400 leading-relaxed">
               Secrets:{' '}
               <span className={status?.configured ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
                 {status?.configured ? 'NVIDIA_API_KEY OK' : 'NVIDIA_API_KEY unset'}
@@ -2094,7 +2096,7 @@ export function ArtifactTestView({
               <span>Outputs saved to runs/</span>
             </div>
           ) : (
-            <div className="text-xs text-slate-400">
+            <div className="min-w-0 flex-1 text-xs text-slate-400 leading-relaxed">
               <span className="text-emerald-400 font-medium">Browser-direct /v1/chat/completions</span>
               <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
               <span className={hfConfigured || selectedTaskIsCached ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
@@ -2109,7 +2111,7 @@ export function ArtifactTestView({
             </div>
           )}
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {runScope === 'batch' && batchRunning && (
               <button
                 type="button"
@@ -2138,10 +2140,10 @@ export function ArtifactTestView({
                   runScope === 'batch' &&
                   (batchQueuedTaskIds.length === 0 || (testBackend === 'nim' && !status?.configured)))
               }
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0 max-w-full"
             >
-              <Play className="w-3.5 h-3.5" />
-              <span>
+              <Play className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate max-w-xs sm:max-w-sm">
                 {running
                   ? nimProgress || 'Running...'
                   : batchRunning
@@ -2269,8 +2271,8 @@ export function ArtifactTestView({
       {result && (
         <div className="space-y-6">
           <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-5 space-y-4">
-            <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-              <div className="grid grid-cols-2 sm:grid-cols-6 gap-5 text-xs flex-1">
+            <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-4 text-xs flex-1">
                 <div>
                   <div className="text-slate-400">Artifact Status</div>
                   <div

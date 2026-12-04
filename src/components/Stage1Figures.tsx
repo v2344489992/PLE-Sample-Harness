@@ -216,48 +216,53 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
         </div>
 
         <div className="p-4 bg-[#0B111E] overflow-x-auto">
-          <svg
-            ref={fig2Ref}
-            viewBox="0 0 720 240"
-            className="w-full max-w-[720px] h-auto font-mono"
-            role="img"
-            aria-label="Cross-Model Score and Token Cost Comparison Chart"
-          >
-            <rect width="720" height="240" fill="#0B111E" />
-            <text x="20" y="26" fill="#F8FAFC" fontSize="13" fontWeight="600">
-              Cross-Model Dev Score (Amber) &amp; Mean Tokens/Task (Slate Blue)
-            </text>
+          {(() => {
+            const fig2Height = Math.max(240, 58 + state.models.length * 46);
+            return (
+              <svg
+                ref={fig2Ref}
+                viewBox={`0 0 720 ${fig2Height}`}
+                className="w-full max-w-[720px] h-auto font-mono"
+                role="img"
+                aria-label="Cross-Model Score and Token Cost Comparison Chart"
+              >
+                <rect width="720" height={fig2Height} fill="#0B111E" />
+                <text x="20" y="26" fill="#F8FAFC" fontSize="13" fontWeight="600">
+                  Cross-Model Dev Score (Amber) &amp; Mean Tokens/Task (Slate Blue)
+                </text>
 
-            <rect x="460" y="15" width="10" height="10" fill="#F59E0B" />
-            <text x="476" y="24" fill="#CBD5E1" fontSize="10">Avg Score</text>
-            <rect x="560" y="15" width="10" height="10" fill="#38BDF8" />
-            <text x="576" y="24" fill="#CBD5E1" fontSize="10">Tokens/Task</text>
+                <rect x="460" y="15" width="10" height="10" fill="#F59E0B" />
+                <text x="476" y="24" fill="#CBD5E1" fontSize="10">Avg Score</text>
+                <rect x="560" y="15" width="10" height="10" fill="#38BDF8" />
+                <text x="576" y="24" fill="#CBD5E1" fontSize="10">Tokens/Task</text>
 
-            {state.models.slice(0, 4).map((m, idx) => {
-              const y = 52 + idx * 46;
-              const scorePct = m.avgScore > 0 ? m.avgScore : m.totalTasks > 0 ? m.tasksPassed / m.totalTasks : 0;
-              const scoreW = Math.max(4, Math.min(260, scorePct * 260));
-              const tokW = Math.max(4, Math.min(260, (m.meanTokensPerTask / maxTokens) * 260));
-              return (
-                <g key={m.id}>
-                  <text x="20" y={y + 10} fill="#F8FAFC" fontSize="11" fontWeight="600">
-                    {m.label.slice(0, 28)} {m.isStage2Target ? '[Stage 2]' : ''}
-                  </text>
-                  <rect x="20" y={y + 16} width="260" height="8" rx="2" fill="#162032" />
-                  <rect x="20" y={y + 16} width={scoreW} height="8" rx="2" fill="#F59E0B" />
-                  <text x="288" y={y + 23} fill="#FBBF24" fontSize="10">
-                    {(scorePct * 100).toFixed(0)}% ({m.tasksPassed}/{m.totalTasks})
-                  </text>
+                {state.models.map((m, idx) => {
+                  const y = 52 + idx * 46;
+                  const scorePct = m.avgScore > 0 ? m.avgScore : m.totalTasks > 0 ? m.tasksPassed / m.totalTasks : 0;
+                  const scoreW = Math.max(4, Math.min(260, scorePct * 260));
+                  const tokW = Math.max(4, Math.min(260, (m.meanTokensPerTask / maxTokens) * 260));
+                  return (
+                    <g key={m.id}>
+                      <text x="20" y={y + 10} fill="#F8FAFC" fontSize="11" fontWeight="600">
+                        {m.label.slice(0, 32)} {m.isStage2Target ? '[Stage 2]' : ''}
+                      </text>
+                      <rect x="20" y={y + 16} width="260" height="8" rx="2" fill="#162032" />
+                      <rect x="20" y={y + 16} width={scoreW} height="8" rx="2" fill="#F59E0B" />
+                      <text x="288" y={y + 23} fill="#FBBF24" fontSize="10">
+                        {(scorePct * 100).toFixed(0)}% ({m.tasksPassed}/{m.totalTasks})
+                      </text>
 
-                  <rect x="400" y={y + 16} width="220" height="8" rx="2" fill="#162032" />
-                  <rect x="400" y={y + 16} width={(tokW * 220) / 260} height="8" rx="2" fill="#38BDF8" />
-                  <text x="628" y={y + 23} fill="#CBD5E1" fontSize="10">
-                    {(m.meanTokensPerTask / 1000).toFixed(1)}k
-                  </text>
-                </g>
-              );
-            })}
-          </svg>
+                      <rect x="400" y={y + 16} width="220" height="8" rx="2" fill="#162032" />
+                      <rect x="400" y={y + 16} width={(tokW * 220) / 260} height="8" rx="2" fill="#38BDF8" />
+                      <text x="628" y={y + 23} fill="#CBD5E1" fontSize="10">
+                        {(m.meanTokensPerTask / 1000).toFixed(1)}k
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
+            );
+          })()}
         </div>
       </div>
 

@@ -109,7 +109,6 @@ export const PROVIDER_PRESETS: Record<
     suggestedModels: [
       'openai-compatible/gemma4-26b-a4b',
       'openai-compatible/inkling-2-mini',
-      'openai-compatible/qwen2.5-coder-32b-instruct',
     ],
     defaultBaseUrl: 'http://127.0.0.1:8080/v1',
     defaultApiKeyEnvVar: 'MODEL_API_KEY',

@@ -71,7 +71,25 @@ function loadSavedWriteup(): Stage1WriteupState {
   try {
     const raw = localStorage.getItem(WRITEUP_STORAGE_KEY);
     if (!raw) return DEFAULT_STAGE1_WRITEUP_STATE;
-    return { ...DEFAULT_STAGE1_WRITEUP_STATE, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw) as Partial<Stage1WriteupState>;
+    const merged: Stage1WriteupState = { ...DEFAULT_STAGE1_WRITEUP_STATE, ...parsed };
+    const isUntouchedLegacyTwoModelDefault =
+      Array.isArray(parsed.models) &&
+      parsed.models.length === 2 &&
+      parsed.models[0]?.id === 'nemotron-ultra-550b' &&
+      parsed.models[1]?.id === 'claude-opus-5-5' &&
+      parsed.models.every((m) => (m.tasksPassed || 0) === 0 && (m.avgScore || 0) === 0);
+
+    if (isUntouchedLegacyTwoModelDefault) {
+      merged.models = DEFAULT_STAGE1_WRITEUP_STATE.models;
+      if (
+        typeof parsed.markdownDraft === 'string' &&
+        parsed.markdownDraft.includes('NVIDIA Nemotron 3 Ultra 550B** (`openai-compatible/nvidia/nemotron-3-ultra-550b-a55b`) and **Claude Opus 5.5**')
+      ) {
+        merged.markdownDraft = DEFAULT_STAGE1_WRITEUP_STATE.markdownDraft;
+      }
+    }
+    return merged;
   } catch {
     return DEFAULT_STAGE1_WRITEUP_STATE;
   }

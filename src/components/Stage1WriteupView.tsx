@@ -115,41 +115,81 @@ export function Stage1WriteupView({
     });
   };
 
-  const addLlamaBaselineModel = (kind: 'gemma4-26b-a4b' | 'inkling-2-mini') => {
-    if (state.models.some((m) => m.id === kind)) return;
-    const preset =
-      kind === 'gemma4-26b-a4b'
-        ? {
-            id: 'gemma4-26b-a4b',
-            label: 'Gemma 4 26B-A4B (Q4 llama.cpp)',
-            modelApi: 'openai-compatible/gemma4-26b-a4b',
-            isStage2Target: false,
-            tasksPassed: 0,
-            totalTasks: 29,
-            avgScore: 0,
-            meanTokensPerTask: 48000,
-            estimatedCostUsd: 0,
-            sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
-            modelSpecificNotes:
-              'Q4_K_M weights + q4_0 KV cache (-c 131072 / 262144 max) + --cpu-moe + --jinja; zero API cost locally.',
-          }
-        : {
-            id: 'inkling-2-mini',
-            label: 'Inkling-2-Mini (Q4 llama.cpp)',
-            modelApi: 'openai-compatible/inkling-2-mini',
-            isStage2Target: false,
-            tasksPassed: 0,
-            totalTasks: 29,
-            avgScore: 0,
-            meanTokensPerTask: 36000,
-            estimatedCostUsd: 0,
-            sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
-            modelSpecificNotes:
-              'Q4_K_M weights + q4_0 KV cache (-c 262144 / 1M max) + -fa on + --jinja; fast iteration baseline.',
-          };
+  const STAGE1_MODEL_PRESETS = [
+    {
+      id: 'nemotron-3.5-super-vl-120b-a12b',
+      label: 'Nemotron 3.5 Super VL 120B (API)',
+      modelApi: 'openai-compatible/nvidia/nemotron-3.5-super-vl-120b-a12b',
+      isStage2Target: false,
+      tasksPassed: 0,
+      totalTasks: 29,
+      avgScore: 0,
+      meanTokensPerTask: 38000,
+      estimatedCostUsd: 0.12,
+      sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+      modelSpecificNotes: 'Multimodal VLM via NVIDIA NIM API; useful for CAD/PDF drawing callouts and fast iteration.',
+    },
+    {
+      id: 'nemotron-3-ultra-550b-a55b',
+      label: 'Nemotron 3 Ultra 550B (API)',
+      modelApi: 'openai-compatible/nvidia/nemotron-3-ultra-550b-a55b',
+      isStage2Target: false,
+      tasksPassed: 0,
+      totalTasks: 29,
+      avgScore: 0,
+      meanTokensPerTask: 44000,
+      estimatedCostUsd: 0.24,
+      sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+      modelSpecificNotes: 'Flagship NIM reasoning API model; strong multi-step Python solver synthesis and code-clause checks.',
+    },
+    {
+      id: 'inkling-2-mini',
+      label: 'Inkling-2-Mini (Local)',
+      modelApi: 'openai-compatible/inkling-2-mini',
+      isStage2Target: false,
+      tasksPassed: 0,
+      totalTasks: 29,
+      avgScore: 0,
+      meanTokensPerTask: 36000,
+      estimatedCostUsd: 0,
+      sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+      modelSpecificNotes: 'Local llama.cpp Q4_K_M + q4_0 KV cache (262k default / 1M max, -fa on, --jinja); $0 API cost.',
+    },
+    {
+      id: 'gemma4-26b-a4b',
+      label: 'Gemma 4 26B-A4B (Local)',
+      modelApi: 'openai-compatible/gemma4-26b-a4b',
+      isStage2Target: false,
+      tasksPassed: 0,
+      totalTasks: 29,
+      avgScore: 0,
+      meanTokensPerTask: 46000,
+      estimatedCostUsd: 0,
+      sharedImprovements: 'Early deliverable check + unit verification script + MCP tool summary.',
+      modelSpecificNotes: 'Local llama.cpp Q4_K_M MoE + q4_0 KV cache (131k ctx, --cpu-moe, --jinja); $0 API cost.',
+    },
+  ];
+
+  const addStage1PresetModel = (id: string) => {
+    if (state.models.some((m) => m.id === id)) return;
+    const preset = STAGE1_MODEL_PRESETS.find((m) => m.id === id);
+    if (!preset) return;
     onChangeState({
       ...state,
       models: [...state.models, preset],
+    });
+  };
+
+  const syncAllFourStage1Models = () => {
+    const existingIds = new Set(state.models.map((m) => m.id));
+    const missing = STAGE1_MODEL_PRESETS.filter((p) => !existingIds.has(p.id));
+    if (missing.length === 0) {
+      onChangeState({ ...state, models: STAGE1_MODEL_PRESETS });
+      return;
+    }
+    onChangeState({
+      ...state,
+      models: [...state.models, ...missing],
     });
   };
 
@@ -257,17 +297,17 @@ export function Stage1WriteupView({
 
   return (
     <div className="max-w-6xl mx-auto px-5 py-7 lg:px-8">
-      <div className="mb-6 border-b border-slate-800/80 pb-5 flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
-        <div>
+      <div className="mb-6 border-b border-slate-800/80 pb-5 flex flex-col xl:flex-row xl:items-end xl:justify-between gap-4">
+        <div className="min-w-0 max-w-2xl">
           <h1 className="text-2xl font-bold tracking-tight text-slate-100">
             Stage 1 Writeup &amp; 100-Point Rubric Studio
           </h1>
-          <p className="text-sm text-slate-400 mt-1.5">
-            Track controlled ablations, cross-model generalizability (Nemotron Ultra 550B vs. Claude Opus 5.5), scaling figures, and your sub-2,000-word Kaggle Writeup.
+          <p className="text-sm text-slate-400 mt-1.5 leading-relaxed">
+            Track controlled ablations, cross-model generalizability (Nemotron 3.5 Super VL 120B &amp; Nemotron 3 Ultra 550B API vs. Inkling-2-Mini &amp; Gemma 4 26B-A4B local), scaling figures, and your sub-2,000-word Writeup.
           </p>
         </div>
 
-        <div className="inline-flex p-1 bg-[#111A2B] border border-slate-800 rounded-md gap-1 shrink-0">
+        <div className="inline-flex flex-wrap p-1 bg-[#111A2B] border border-slate-800 rounded-md gap-1 shrink-0 self-start xl:self-auto">
           {(
             [
               ['rubric', `100-Pt Rubric (${totalRubric}/100)`],
@@ -648,44 +688,55 @@ export function Stage1WriteupView({
         <div className="space-y-6">
           {/* Cross-Model Generalizability Table */}
           <section className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-6">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
-              <div>
-                <h2 className="text-base font-semibold text-slate-100">
-                  Cross-Model Generalizability (15 pts)
-                </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Pre-configured with <span className="font-mono text-slate-200">nvidia/nemotron-3-ultra-550b-a55b</span> and{' '}
-                  <span className="font-mono text-slate-200">google-cloud/claude-opus-5-5</span>.
-                </p>
+            <div className="space-y-3 mb-4">
+              <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-100">
+                    Cross-Model Generalizability (15 pts)
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                    4 Stage 1 models configured — API:{' '}
+                    <span className="font-mono text-slate-200">nemotron-3.5-super-vl-120b-a12b</span>,{' '}
+                    <span className="font-mono text-slate-200">nemotron-3-ultra-550b-a55b</span> · Local:{' '}
+                    <span className="font-mono text-slate-200">inkling-2-mini</span>,{' '}
+                    <span className="font-mono text-slate-200">gemma4-26b-a4b</span>.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={syncAllFourStage1Models}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium bg-[#0B111E] border border-slate-700/80 hover:border-amber-500/60 text-amber-300 rounded-md whitespace-nowrap"
+                  >
+                    <span>Load 4 Stage 1 Models</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={addModel}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Model</span>
+                  </button>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => addLlamaBaselineModel('gemma4-26b-a4b')}
-                  disabled={state.models.some((m) => m.id === 'gemma4-26b-a4b')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#0B111E] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-45 text-amber-300 rounded-md"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Gemma 4 26B-A4B (Q4)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => addLlamaBaselineModel('inkling-2-mini')}
-                  disabled={state.models.some((m) => m.id === 'inkling-2-mini')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-[#0B111E] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-45 text-amber-300 rounded-md"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Inkling-2-Mini (Q4)</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={addModel}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-200 rounded-md"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Model</span>
-                </button>
-              </div>
+
+              {STAGE1_MODEL_PRESETS.some((p) => !state.models.some((m) => m.id === p.id)) && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="text-slate-400">Quick-add missing Stage 1 model:</span>
+                  {STAGE1_MODEL_PRESETS.filter((p) => !state.models.some((m) => m.id === p.id)).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => addStage1PresetModel(p.id)}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-[#0B111E] border border-slate-800 hover:border-amber-500/60 text-amber-300 rounded font-mono"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>{p.id}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             {!isStage2ModelValid && (
@@ -705,20 +756,23 @@ export function Stage1WriteupView({
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center text-xs">
                     <input
                       type="text"
+                      aria-label={`Display label for ${m.id}`}
                       value={m.label}
                       onChange={(e) => updateModel(m.id, { label: e.target.value })}
                       className="md:col-span-3 px-2.5 py-1.5 bg-[#111A2B] border border-slate-800 rounded text-slate-100 font-semibold"
                     />
                     <input
                       type="text"
+                      aria-label={`model_api for ${m.label}`}
                       value={m.modelApi}
                       onChange={(e) => updateModel(m.id, { modelApi: e.target.value })}
-                      className="md:col-span-4 px-2.5 py-1.5 font-mono bg-[#111A2B] border border-slate-800 rounded text-slate-300"
+                      className="md:col-span-3 px-2.5 py-1.5 font-mono bg-[#111A2B] border border-slate-800 rounded text-slate-300"
                     />
                     <div className="md:col-span-2 flex items-center gap-1.5">
                       <span className="text-slate-400">Pass:</span>
                       <input
                         type="number"
+                        aria-label={`Tasks passed for ${m.label}`}
                         min={0}
                         max={29}
                         value={m.tasksPassed}
@@ -728,26 +782,33 @@ export function Stage1WriteupView({
                       <span className="text-slate-500 font-mono">/29</span>
                     </div>
                     <div className="md:col-span-2 flex items-center gap-1.5">
-                      <span className="text-slate-400">Tok:</span>
+                      <span className="text-slate-400">Avg:</span>
                       <input
                         type="number"
-                        step={1000}
-                        value={m.meanTokensPerTask}
-                        onChange={(e) =>
-                          updateModel(m.id, { meanTokensPerTask: Number(e.target.value) })
-                        }
-                        className="w-20 px-2 py-1 font-mono tabular-nums bg-[#111A2B] border border-slate-800 rounded text-slate-100"
+                        aria-label={`Average score for ${m.label}`}
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={m.avgScore}
+                        onChange={(e) => updateModel(m.id, { avgScore: Number(e.target.value) })}
+                        className="w-16 px-2 py-1 font-mono tabular-nums bg-[#111A2B] border border-slate-800 rounded text-slate-100"
                       />
                     </div>
-                    <label className="md:col-span-1 flex items-center gap-1 text-[11px] text-amber-400 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={m.isStage2Target}
-                        onChange={(e) => updateModel(m.id, { isStage2Target: e.target.checked })}
-                        className="accent-amber-500"
-                      />
-                      <span>Stage 2</span>
-                    </label>
+                    <div className="md:col-span-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-400">Tok:</span>
+                        <input
+                          type="number"
+                          aria-label={`Mean tokens per task for ${m.label}`}
+                          step={1000}
+                          value={m.meanTokensPerTask}
+                          onChange={(e) =>
+                            updateModel(m.id, { meanTokensPerTask: Number(e.target.value) })
+                          }
+                          className="w-20 px-2 py-1 font-mono tabular-nums bg-[#111A2B] border border-slate-800 rounded text-slate-100"
+                        />
+                      </div>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-3 text-xs items-center">
@@ -763,9 +824,18 @@ export function Stage1WriteupView({
                       value={m.modelSpecificNotes}
                       onChange={(e) => updateModel(m.id, { modelSpecificNotes: e.target.value })}
                       placeholder="Model-specific behavior / cost trade-off..."
-                      className="md:col-span-6 px-2.5 py-1.5 bg-[#111A2B] border border-slate-800 rounded text-slate-300"
+                      className="md:col-span-5 px-2.5 py-1.5 bg-[#111A2B] border border-slate-800 rounded text-slate-300"
                     />
-                    <div className="md:col-span-1 text-right">
+                    <div className="md:col-span-2 flex items-center justify-between gap-2">
+                      <label className="flex items-center gap-1.5 text-[11px] text-amber-400 cursor-pointer whitespace-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={m.isStage2Target}
+                          onChange={(e) => updateModel(m.id, { isStage2Target: e.target.checked })}
+                          className="accent-amber-500"
+                        />
+                        <span>Stage 2</span>
+                      </label>
                       {state.models.length > 1 && (
                         <button
                           type="button"
