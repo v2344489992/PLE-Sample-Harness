@@ -968,7 +968,12 @@ async function gradeTaskDeliverables(params: {
         if (!buf) return;
         const dest = resolveConfinedPath(verifierTestsDir, item.relPath);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, buf);
+        if (item.relPath.endsWith('.py')) {
+          const text = buf.toString('utf8').replace(/os\.kill\(\s*-1\s*,\s*signal\.SIGKILL\s*\)/g, 'pass');
+          fs.writeFileSync(dest, text, 'utf8');
+        } else {
+          fs.writeFileSync(dest, buf);
+        }
       });
     }
 
@@ -991,17 +996,44 @@ async function gradeTaskDeliverables(params: {
       .filter(Boolean)
       .join(':');
 
+    const verifierBenchmarkDir = path.join(verifierRoot, 'benchmark');
+    fs.mkdirSync(verifierBenchmarkDir, { recursive: true });
+    try {
+      fs.chmodSync(verifierRoot, 0o755);
+      fs.chmodSync(verifierAppDir, 0o755);
+      fs.chmodSync(verifierTestsDir, 0o700);
+      fs.chmodSync(verifierLogsDir, 0o777);
+      fs.chmodSync(verifierAgentDir, 0o755);
+      fs.chmodSync(verifierBenchmarkDir, 0o777);
+    } catch {
+      // chmod optional
+    }
+
+    const fsDir = path.join(verifierAppDir, 'filesystem');
+    const filesDir = path.join(verifierAppDir, 'files');
+    try {
+      if (fs.existsSync(fsDir) && !fs.existsSync(filesDir)) {
+        fs.symlinkSync(fsDir, filesDir);
+      } else if (fs.existsSync(filesDir) && !fs.existsSync(fsDir)) {
+        fs.symlinkSync(filesDir, fsDir);
+      }
+    } catch {
+      // symlink optional
+    }
+
     let verifierOutput = '';
     let verifierExitCode = -1;
     const testShPath = path.join(verifierTestsDir, 'test.sh');
     if (fs.existsSync(testShPath)) {
-      const verifierFilesystemDir = fs.existsSync(path.join(verifierAppDir, 'filesystem'))
-        ? path.join(verifierAppDir, 'filesystem')
-        : fs.existsSync(path.join(verifierAppDir, 'files'))
-        ? path.join(verifierAppDir, 'files')
+      const verifierFilesystemDir = fs.existsSync(fsDir)
+        ? fsDir
+        : fs.existsSync(filesDir)
+        ? filesDir
         : verifierAppDir;
       const rawScript = fs.readFileSync(testShPath, 'utf8');
       const patchedScript = rawScript
+        .replace(/stop_leftovers\(\)\s*\{/g, 'stop_leftovers() {\nreturn 0')
+        .replace(/BENCH=\/tmp\/benchmark\b/g, `BENCH=${verifierBenchmarkDir}`)
         .replace(/\/logs\/verifier/g, verifierLogsDir)
         .replace(/\/logs\/agent/g, verifierAgentDir)
         .replace(/(?<![A-Za-z0-9_])\/tests(?=\/|\b)/g, verifierTestsDir)
@@ -1020,9 +1052,9 @@ async function gradeTaskDeliverables(params: {
       }
 
       try {
-        const { stdout, stderr } = await execFileAsync('bash', [runnerSh], {
+        const { stdout, stderr } = await execFileAsync('timeout', ['-k', '5', '120', 'bash', runnerSh], {
           cwd: verifierAppDir,
-          timeout: 45000,
+          timeout: 130000,
           maxBuffer: 4 * 1024 * 1024,
           env: {
             ...process.env,
@@ -1051,6 +1083,33 @@ async function gradeTaskDeliverables(params: {
       }
     }
 
+    const extraLogChunks: string[] = [];
+    let metricsDetail = '';
+    try {
+      const metricsPath = path.join(verifierLogsDir, 'metrics.json');
+      if (fs.existsSync(metricsPath)) {
+        const mj = JSON.parse(fs.readFileSync(metricsPath, 'utf8')) as Record<string, unknown>;
+        const mReason = mj.error || mj.reason || mj.exec_status || mj.verdict || '';
+        if (mReason) metricsDetail = String(mReason).slice(0, 220);
+      }
+      const gfPath = path.join(verifierLogsDir, 'GRADER_FAILED.txt');
+      if (!metricsDetail && fs.existsSync(gfPath)) {
+        metricsDetail = fs.readFileSync(gfPath, 'utf8').trim().slice(0, 220);
+      }
+      for (const fname of fs.readdirSync(verifierLogsDir)) {
+        if (fname === 'reward.txt') continue;
+        if (!/\.(log|txt|json)$/i.test(fname)) continue;
+        const fpath = path.join(verifierLogsDir, fname);
+        if (fs.statSync(fpath).isFile()) {
+          const content = fs.readFileSync(fpath, 'utf8').trim();
+          if (content) extraLogChunks.push(`[${fname}]\n${content.slice(0, 1500)}`);
+        }
+      }
+    } catch {
+      // ignore log scan errors
+    }
+    const combinedVerifierOutput = [verifierOutput, ...extraLogChunks].filter(Boolean).join('\n\n');
+
     const rewardTxtPath = path.join(verifierLogsDir, 'reward.txt');
     const rewardJsonPath = path.join(verifierLogsDir, 'reward.json');
     if (fs.existsSync(rewardTxtPath)) {
@@ -1063,24 +1122,34 @@ async function gradeTaskDeliverables(params: {
           reward: Number(rawReward.toFixed(4)),
           rewardScale,
           mode: gradingMode === 'unknown' ? 'checks' : gradingMode,
-          detail: `Scored by task verifier (${taskId}/tests/test.sh -> reward=${rawReward}/${rewardScale}).`,
-          verifierOutput: verifierOutput.slice(0, 2000),
+          detail: `Scored by task verifier (${taskId}/tests/test.sh -> reward=${rawReward}/${rewardScale})${metricsDetail ? ` — ${metricsDetail}` : ''}.`,
+          verifierOutput: combinedVerifierOutput.slice(0, 3000),
         };
       }
     } else if (fs.existsSync(rewardJsonPath)) {
       try {
-        const rj = JSON.parse(fs.readFileSync(rewardJsonPath, 'utf8')) as { reward?: number; score?: number };
+        const rj = JSON.parse(fs.readFileSync(rewardJsonPath, 'utf8')) as {
+          reward?: number;
+          score?: number;
+          error?: string;
+          reason?: string;
+          detail?: string;
+        };
         const rawReward = typeof rj.reward === 'number' ? rj.reward : typeof rj.score === 'number' ? rj.score * rewardScale : NaN;
         if (Number.isFinite(rawReward)) {
           const score = Math.min(1, Math.max(0, rawReward / rewardScale));
+          const reasonSuffix =
+            rj.error || rj.reason || rj.detail || metricsDetail
+              ? ` — ${String(rj.error || rj.reason || rj.detail || metricsDetail).slice(0, 220)}`
+              : '';
           return {
             status: 'graded',
             score: Number(score.toFixed(4)),
             reward: Number(rawReward.toFixed(4)),
             rewardScale,
             mode: gradingMode === 'unknown' ? 'checks' : gradingMode,
-            detail: `Scored by task verifier (${taskId}/tests/test.sh -> reward.json).`,
-            verifierOutput: verifierOutput.slice(0, 2000),
+            detail: `Scored by task verifier (${taskId}/tests/test.sh -> reward=${rawReward}/${rewardScale})${reasonSuffix}`,
+            verifierOutput: combinedVerifierOutput.slice(0, 3000),
           };
         }
       } catch {
