@@ -2426,6 +2426,25 @@ class Agent:
     Returns:
       Confirmation string with the resulting file size in bytes.
     """
+    ext = posixpath.splitext(path.lower())[1]
+    if ext in {
+        ".docx",
+        ".xlsx",
+        ".xlsm",
+        ".xls",
+        ".pdf",
+        ".zip",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".dwg",
+        ".bin",
+    }:
+      return (
+          f"error: write_file writes UTF-8 text only and cannot create binary {ext} "
+          f"files ({path}). Generate {path} via python3 in bash (using python-docx/"
+          "openpyxl or zipfile + xml.etree.ElementTree) and verify with inspect_artifact."
+      )
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )

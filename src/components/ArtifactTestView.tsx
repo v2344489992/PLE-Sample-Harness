@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, Copy, Download, FileText, Play, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Download, FileText, Play, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LLAMA_MODEL_SPECS, PROVIDER_PRESETS } from '../engine/presets';
 import { OFFLINE_29_DEV_TASKS } from '../engine/writeupData';
@@ -16,6 +16,7 @@ const FAILURE_CATEGORIES: FailureCategory[] = [
 
 interface ArtifactTestViewProps {
   config: SubmissionConfig;
+  onUpdateConfig?: (patch: Partial<SubmissionConfig>) => void;
   focusedTaskId?: string | null;
   initialRunScope?: 'single' | 'batch';
   tasks?: DevTaskRecord[];
@@ -34,6 +35,15 @@ interface ArtifactTestViewProps {
       failureReason?: string;
     }
   ) => void;
+  datasetStatus: DatasetStoreSummary | null;
+  cachedTaskIdSet: Set<string>;
+  syncingStore: boolean;
+  syncProgressText: string | null;
+  syncJobId?: string | null;
+  onSyncStoreOnce: () => Promise<void>;
+  onCancelSync?: () => Promise<void>;
+  onRefreshStoreStatus: () => Promise<void>;
+  onProcessStatusChange?: (label: string | null) => void;
 }
 
 interface NimStatusResponse {
@@ -57,10 +67,10 @@ interface McpProbeResponse {
   servers: McpProbeServerResult[];
 }
 
-interface DatasetStoreSummary {
+export interface DatasetStoreSummary {
   dataDir: string;
   hfConfigured: boolean;
-  nimConfigured: boolean;
+  nimConfigured?: boolean;
   tasksCount: number;
   runsCount: number;
   totalBytes: number;
@@ -178,10 +188,20 @@ function stripThinkText(text: string): string {
 
 export function ArtifactTestView({
   config,
+  onUpdateConfig,
   focusedTaskId,
   initialRunScope = 'single',
   tasks,
   onRecordTaskResult,
+  datasetStatus,
+  cachedTaskIdSet,
+  syncingStore,
+  syncProgressText,
+  syncJobId,
+  onSyncStoreOnce,
+  onCancelSync,
+  onRefreshStoreStatus,
+  onProcessStatusChange,
 }: ArtifactTestViewProps) {
   const [status, setStatus] = useState<NimStatusResponse | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -222,9 +242,6 @@ export function ArtifactTestView({
   const [streamSource, setStreamSource] = useState<'local-store' | 'huggingface' | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
 
-  const [datasetStatus, setDatasetStatus] = useState<DatasetStoreSummary | null>(null);
-  const [syncingStore, setSyncingStore] = useState<boolean>(false);
-  const [syncProgressText, setSyncProgressText] = useState<string | null>(null);
   const [batchSubset, setBatchSubset] = useState<'cached' | 'untested' | 'all29'>('cached');
   const [batchRunning, setBatchRunning] = useState<boolean>(false);
   const [batchJobId, setBatchJobId] = useState<string | null>(null);
@@ -241,17 +258,23 @@ export function ArtifactTestView({
   const [copiedFile, setCopiedFile] = useState<boolean>(false);
   const [savedToTracker, setSavedToTracker] = useState<boolean>(false);
   const [fallbackOnOverload, setFallbackOnOverload] = useState<boolean>(true);
-  const [mcpServers, setMcpServers] = useState<VmMcpServerConfig[]>(() =>
-    config.vmMcpServers && config.vmMcpServers.length > 0
-      ? config.vmMcpServers
-      : [{ id: 'vm-tools', name: 'vm-tools', url: 'http://127.0.0.1:8000/mcp/', enabled: false }]
-  );
   const [envMcpServers, setEnvMcpServers] = useState<Array<{ name: string; url: string }>>([]);
   const [probingMcp, setProbingMcp] = useState<boolean>(false);
   const [mcpProbeError, setMcpProbeError] = useState<string | null>(null);
   const [mcpProbeResult, setMcpProbeResult] = useState<McpProbeResponse | null>(null);
+  const [showAdvancedOptions, setShowAdvancedOptions] = useState<boolean>(() =>
+    Boolean(config.vmMcpServers?.some((s) => s.enabled))
+  );
 
   const previewSeqRef = useRef<number>(0);
+  const prevFocusedTaskRef = useRef<string | null | undefined>(focusedTaskId);
+
+  const mcpServers = useMemo(() => config.vmMcpServers || [], [config.vmMcpServers]);
+
+  const updateMcpServers = (updater: (prev: VmMcpServerConfig[]) => VmMcpServerConfig[]) => {
+    const next = updater(mcpServers);
+    onUpdateConfig?.({ vmMcpServers: next });
+  };
 
   const safeReadJson = async <T = Record<string, unknown>>(resp: globalThis.Response, label: string): Promise<T> => {
     const raw = await resp.text();
@@ -275,15 +298,53 @@ export function ArtifactTestView({
 
   useEffect(() => {
     setRunScope(initialRunScope);
-    if (initialRunScope === 'batch' && testBackend === 'self-test') {
-      setTestBackend(config.providerRoute === 'local-llamacpp' ? 'llamacpp' : 'nim');
+    if (initialRunScope === 'batch') {
+      setTestBackend((prev) =>
+        prev === 'self-test'
+          ? config.providerRoute === 'local-llamacpp'
+            ? 'llamacpp'
+            : 'nim'
+          : prev
+      );
     }
-  }, [initialRunScope, config.providerRoute, testBackend]);
+  }, [initialRunScope, config.providerRoute]);
 
-  const cachedTaskIdSet = useMemo(
-    () => new Set((datasetStatus?.cachedTasks || []).map((c) => c.taskId)),
-    [datasetStatus]
-  );
+  useEffect(() => {
+    if (running || batchRunning) return;
+    const clean = config.modelId.replace(/^(openai-compatible|google-cloud)\//, '');
+    if (NIM_MODELS.includes(clean)) {
+      setSelectedModel(clean);
+    }
+    if (LLAMA_MODELS.includes(clean)) {
+      setLlamaModel(clean);
+    }
+    if (config.llamaTopology === 'kaggle-tunnel' || config.executionPattern === 'kaggle-pattern-a') {
+      if (config.localTunnelUrl) setLlamaEndpoint(config.localTunnelUrl);
+    } else if (config.providerRoute === 'local-llamacpp' && config.baseUrl) {
+      setLlamaEndpoint(config.baseUrl);
+    }
+  }, [
+    config.modelId,
+    config.providerRoute,
+    config.baseUrl,
+    config.localTunnelUrl,
+    config.llamaTopology,
+    config.executionPattern,
+    running,
+    batchRunning,
+  ]);
+
+  useEffect(() => {
+    if (!onProcessStatusChange) return;
+    if (batchRunning) {
+      onProcessStatusChange(batchProgressText || 'Running batch evaluation...');
+    } else if (running) {
+      onProcessStatusChange(nimProgress || `Running ${selectedTaskId}...`);
+    } else {
+      onProcessStatusChange(null);
+    }
+  }, [running, batchRunning, nimProgress, batchProgressText, selectedTaskId, onProcessStatusChange]);
+
   const selectedTaskIsCached = cachedTaskIdSet.has(selectedTaskId);
 
   const fetchHfTaskPreview = useCallback(async (id: string) => {
@@ -322,24 +383,26 @@ export function ArtifactTestView({
   }, []);
 
   useEffect(() => {
-    const targetId = focusedTaskId || selectedTaskId;
-    if (focusedTaskId && focusedTaskId !== selectedTaskId) {
+    let targetId = selectedTaskId;
+    if (focusedTaskId && focusedTaskId !== prevFocusedTaskRef.current) {
+      prevFocusedTaskRef.current = focusedTaskId;
+      targetId = focusedTaskId;
       setSelectedTaskId(focusedTaskId);
     }
     if (targetId && (hfConfigured || cachedTaskIdSet.has(targetId))) {
-      fetchHfTaskPreview(targetId);
+      void fetchHfTaskPreview(targetId);
     }
-  }, [focusedTaskId, hfConfigured, cachedTaskIdSet, fetchHfTaskPreview]);
+  }, [focusedTaskId, selectedTaskId, hfConfigured, cachedTaskIdSet, fetchHfTaskPreview]);
 
   const fetchStatus = useCallback(async () => {
     setLoadingStatus(true);
     setStatusError(null);
     try {
-      const [nimResp, hfResp, vmResp, dsResp] = await Promise.all([
+      const [nimResp, hfResp, vmResp] = await Promise.all([
         fetch('/api/nim/status'),
         fetch('/api/hf/status'),
         fetch('/api/vm/status'),
-        fetch('/api/dataset/status'),
+        onRefreshStoreStatus(),
       ]);
       if (!nimResp.ok) {
         throw new Error(`Status check failed (${nimResp.status})`);
@@ -357,16 +420,12 @@ export function ArtifactTestView({
         );
         setEnvMcpServers(Array.isArray(vmData.envMcpServers) ? vmData.envMcpServers : []);
       }
-      if (dsResp.ok) {
-        const dsData = await safeReadJson<DatasetStoreSummary>(dsResp, 'Dataset store status');
-        setDatasetStatus(dsData);
-      }
     } catch (err) {
       setStatusError(err instanceof Error ? err.message : 'Unable to reach test backend.');
     } finally {
       setLoadingStatus(false);
     }
-  }, []);
+  }, [onRefreshStoreStatus]);
 
   const getActiveMcpPayload = () =>
     mcpServers
@@ -402,7 +461,7 @@ export function ArtifactTestView({
   };
 
   useEffect(() => {
-    fetchStatus();
+    void fetchStatus();
   }, [fetchStatus]);
 
   const handleTaskChange = (id: string) => {
@@ -891,7 +950,7 @@ export function ArtifactTestView({
             });
             continue;
           }
-          finalMessage = (finalHead + candidateText).trim() || stripThinkText(msg.reasoning_content || '');
+          finalMessage = (finalHead + candidateText).trim();
           break;
         }
 
@@ -962,9 +1021,7 @@ export function ArtifactTestView({
               if (flushCalls.length > 0) {
                 await executeLlamaToolCalls(maxTurns, flushCalls, 0);
               } else if (!finalMessage) {
-                finalMessage =
-                  stripThinkText(flushMsg.content || '') ||
-                  stripThinkText(flushMsg.reasoning_content || '');
+                finalMessage = stripThinkText(flushMsg.content || '');
               }
             }
           }
@@ -1003,9 +1060,7 @@ export function ArtifactTestView({
             const wOut = Number(wrapData.usage?.completion_tokens || 0);
             totalIn += wIn;
             totalOut += wOut;
-            finalMessage =
-              stripThinkText(wrapData.choices?.[0]?.message?.content || '') ||
-              stripThinkText(wrapData.choices?.[0]?.message?.reasoning_content || '');
+            finalMessage = stripThinkText(wrapData.choices?.[0]?.message?.content || '');
           }
         } catch {
           // fall through to deterministic fallback below
@@ -1221,59 +1276,6 @@ export function ArtifactTestView({
     }
     return all29;
   }, [batchSubset, cachedTaskIdSet, tasks]);
-
-  const handleSyncStoreOnce = async () => {
-    setSyncingStore(true);
-    setRunError(null);
-    setSyncProgressText('Starting single-location download of all 29 tasks...');
-    try {
-      const allIds = (tasks && tasks.length > 0 ? tasks : OFFLINE_29_DEV_TASKS).map((t) => t.id);
-      const startResp = await fetch('/api/dataset/sync/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ taskIds: allIds, forceRefresh: false }),
-      });
-      const startData = await safeReadJson<{ jobId?: string; error?: string }>(startResp, 'Dataset sync start');
-      if (!startResp.ok || !startData.jobId) {
-        throw new Error(startData.error || `Dataset sync failed (HTTP ${startResp.status})`);
-      }
-      const jid = startData.jobId;
-      for (let poll = 0; poll < 3600; poll++) {
-        await new Promise((r) => setTimeout(r, 1200));
-        const stResp = await fetch(`/api/dataset/sync/status/${encodeURIComponent(jid)}`);
-        if (!stResp.ok) break;
-        const st = await safeReadJson<{
-          status: 'running' | 'done' | 'error' | 'cancelled';
-          totalTasks: number;
-          completedCount: number;
-          syncedCount: number;
-          skippedCachedCount: number;
-          bytesDownloaded: number;
-          currentTaskId: string | null;
-          failedTasks?: Array<{ taskId: string; error: string }>;
-          error?: string;
-        }>(stResp, 'Dataset sync status');
-        const mb = (st.bytesDownloaded / 1048576).toFixed(1);
-        setSyncProgressText(
-          `${st.completedCount}/${st.totalTasks} checked · ${st.syncedCount} downloaded (${mb} MB), ${st.skippedCachedCount} cached${
-            st.currentTaskId ? ` · ${st.currentTaskId}` : ''
-          }`
-        );
-        if (st.status !== 'running') {
-          if (st.status === 'error') setRunError(st.error || 'Dataset store sync failed.');
-          else if (st.failedTasks && st.failedTasks.length > 0) {
-            setRunError(`${st.failedTasks.length} task(s) failed to sync (first: ${st.failedTasks[0].taskId}: ${st.failedTasks[0].error}).`);
-          }
-          break;
-        }
-      }
-      await fetchStatus();
-    } catch (err) {
-      setRunError(err instanceof Error ? err.message : 'Failed syncing dataset store.');
-    } finally {
-      setSyncingStore(false);
-    }
-  };
 
   const handleRunBatchInference = async () => {
     if (batchQueuedTaskIds.length === 0) {
@@ -1535,588 +1537,527 @@ export function ArtifactTestView({
 
   return (
     <div className="space-y-6">
-      {/* Server Key Readiness Notice */}
-      {testBackend !== 'self-test' && !loadingStatus && !hfConfigured && !(runScope === 'single' && selectedTaskIsCached) && !(runScope === 'batch' && (datasetStatus?.tasksCount || 0) > 0) && (
-        <div className="bg-[#111A2B] border border-amber-500/40 rounded-lg p-5 flex items-start gap-3">
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div className="text-xs leading-relaxed">
-            <div className="font-semibold text-amber-300">
-              HF_TOKEN is not set in server environment (and no local dataset store cached yet)
-            </div>
-            <p className="text-slate-300 mt-1">
-              Add <span className="font-mono text-slate-100">HF_TOKEN</span> in AI Studio{' '}
-              <span className="font-medium text-slate-100">Settings → Secrets</span> or your VM <span className="font-mono text-slate-100">.env</span> to download tasks once into{' '}
-              <span className="font-mono text-slate-100">{datasetStatus?.dataDir || './data/ple_dataset'}</span>, or run the local{' '}
-              <span className="font-medium text-slate-100">custom-openai Harness Test</span>.
-            </p>
+      {/* Compact Environment Notices */}
+      {testBackend !== 'self-test' &&
+        !loadingStatus &&
+        !hfConfigured &&
+        !(runScope === 'single' && selectedTaskIsCached) &&
+        !(runScope === 'batch' && (datasetStatus?.tasksCount || 0) > 0) && (
+          <div className="bg-neutral-950 border border-neutral-700 rounded-lg px-4 py-3 flex items-center gap-3 text-xs text-neutral-200">
+            <AlertTriangle className="w-4 h-4 text-white shrink-0" />
+            <span>
+              Set <span className="font-mono text-white">HF_TOKEN</span> in Secrets to download remote tasks, or switch to{' '}
+              <span className="font-semibold text-white">Harness Self-Test</span>.
+            </span>
           </div>
-        </div>
-      )}
+        )}
 
       {testBackend === 'nim' && status && !status.configured && (
-        <div className="bg-[#111A2B] border border-amber-500/40 rounded-lg p-5 flex items-start gap-3">
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div className="text-xs leading-relaxed">
-            <div className="font-semibold text-amber-300">
-              NVIDIA_API_KEY is not set in server environment
-            </div>
-            <p className="text-slate-300 mt-1">
-              Add <span className="font-mono text-slate-100">NVIDIA_API_KEY</span> in AI Studio{' '}
-              <span className="font-medium text-slate-100">Settings → Secrets</span>, switch to{' '}
-              <span className="font-medium text-slate-100">Local llama.cpp</span>, or run{' '}
-              <span className="font-medium text-slate-100">custom-openai Harness Test</span> without API keys.
-            </p>
-          </div>
+        <div className="bg-neutral-950 border border-neutral-700 rounded-lg px-4 py-3 flex items-center gap-3 text-xs text-neutral-200">
+          <AlertTriangle className="w-4 h-4 text-white shrink-0" />
+          <span>
+            <span className="font-mono text-white">NVIDIA_API_KEY</span> is not set in Secrets. Add it, switch to Local llama.cpp, or run Harness Self-Test.
+          </span>
         </div>
       )}
 
       {statusError && (
-        <div className="bg-[#111A2B] border border-red-500/40 rounded-lg p-4 text-xs text-red-300">
-          {statusError}
+        <div className="bg-neutral-950 border border-neutral-600 rounded-lg p-4 text-xs text-white">
+          Error: {statusError}
         </div>
       )}
 
-      {/* Test Configuration Card */}
-      <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-6">
-        <div className="space-y-4 mb-6 pb-5 border-b border-slate-800/80">
-          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
-            <div className="min-w-0 flex-1">
-              <h2 className="text-base font-semibold text-slate-100">
-                {testBackend === 'self-test'
-                  ? 'custom-openai Harness Verification Suite'
-                  : runScope === 'batch'
-                  ? `Batch Inference from Single Store (${testBackend === 'nim' ? 'NVIDIA NIM' : 'Local llama.cpp'})`
-                  : `Run 1 Task (${testBackend === 'nim' ? 'NVIDIA NIM Live Test' : 'Local llama.cpp Live Test'})`}
-              </h2>
-              <p className="text-xs text-slate-400 mt-1 max-w-3xl leading-relaxed">
-                {testBackend === 'self-test'
-                  ? 'Validates custom-openai-harness against ple/kit/spec.py, serve.py tool calls, MCP discovery, remedy, compaction, cancel, and live Protocol v1 WebSocket frames.'
-                  : runScope === 'batch'
-                  ? 'Downloads all dataset files once into PLE_DATA_DIR, then runs inference sequentially per task and persists outputs in runs/.'
-                  : 'Validates custom-openai tool calling and deliverable output from your single local dataset store or Hugging Face stream.'}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={fetchStatus}
-              disabled={loadingStatus}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded-md transition-colors whitespace-nowrap shrink-0 self-start"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
-              <span>Refresh</span>
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex flex-wrap p-1 bg-[#0B111E] border border-slate-800 rounded-md gap-1">
+      {/* Main Test Runner Panel */}
+      <div className="bg-neutral-950 border border-neutral-800 rounded-lg divide-y divide-neutral-800">
+        {/* Top Row: Backend & Scope Switcher + Refresh */}
+        <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex p-1 bg-black border border-neutral-800 rounded-md gap-1">
               <button
                 type="button"
                 onClick={() => setTestBackend('self-test')}
                 className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                   testBackend === 'self-test'
-                    ? 'bg-amber-500 text-slate-950 font-semibold'
-                    : 'text-slate-400 hover:text-slate-100'
+                    ? 'bg-white text-black font-semibold'
+                    : 'text-neutral-400 hover:text-white'
                 }`}
               >
-                custom-openai Harness Test
+                Harness Self-Test
               </button>
               <button
                 type="button"
                 onClick={() => setTestBackend('nim')}
                 className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                   testBackend === 'nim'
-                    ? 'bg-amber-500 text-slate-950 font-semibold'
-                    : 'text-slate-400 hover:text-slate-100'
+                    ? 'bg-white text-black font-semibold'
+                    : 'text-neutral-400 hover:text-white'
                 }`}
               >
-                NVIDIA NIM (Server Key)
+                NVIDIA NIM
               </button>
               <button
                 type="button"
                 onClick={() => setTestBackend('llamacpp')}
                 className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                   testBackend === 'llamacpp'
-                    ? 'bg-amber-500 text-slate-950 font-semibold'
-                    : 'text-slate-400 hover:text-slate-100'
+                    ? 'bg-white text-black font-semibold'
+                    : 'text-neutral-400 hover:text-white'
                 }`}
               >
-                Local llama.cpp (Browser → Sandbox)
+                Local llama.cpp
               </button>
             </div>
 
             {testBackend !== 'self-test' && (
-              <div className="inline-flex p-1 bg-[#0B111E] border border-slate-800 rounded-md gap-1">
+              <div className="inline-flex p-1 bg-black border border-neutral-800 rounded-md gap-1">
                 <button
                   type="button"
                   onClick={() => setRunScope('single')}
                   className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                     runScope === 'single'
-                      ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:text-slate-100'
+                      ? 'bg-white text-black font-semibold'
+                      : 'text-neutral-400 hover:text-white'
                   }`}
                 >
-                  Single Task
+                  Single
                 </button>
                 <button
                   type="button"
                   onClick={() => setRunScope('batch')}
                   className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
                     runScope === 'batch'
-                      ? 'bg-amber-500 text-slate-950 font-semibold'
-                      : 'text-slate-400 hover:text-slate-100'
+                      ? 'bg-white text-black font-semibold'
+                      : 'text-neutral-400 hover:text-white'
                   }`}
                 >
-                  Batch (Local Store)
+                  Batch
                 </button>
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => void fetchStatus()}
+            disabled={loadingStatus}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-neutral-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingStatus ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
         </div>
 
-        {testBackend === 'self-test' ? (
-          <div className="bg-[#0B111E] border border-slate-800/90 rounded-md p-4 text-xs text-slate-300 space-y-2">
-            <div className="font-semibold text-slate-100">
-              Target Suite: <span className="font-mono text-amber-400">custom-openai-harness/</span>{' '}
-              <span className="text-slate-500">·</span>{' '}
-              <span className="font-mono text-slate-300">ple/sample_submissions/custom-openai</span>
-            </div>
-            <p className="text-slate-400 leading-relaxed">
-              Runs <span className="font-mono text-slate-200">tests/test_custom_openai_harness.py</span> and{' '}
-              <span className="font-mono text-slate-200">tests/test_protocol_ws.mjs</span> locally on the Node + Python 3.11 server: verifies{' '}
-              <span className="font-mono text-slate-200">submission.yaml</span> against <span className="font-mono text-slate-200">ple/kit/spec.py</span>, exercises{' '}
-              <span className="font-mono text-slate-200">serve.py</span> (<span className="font-mono text-slate-200">bash</span>,{' '}
-              <span className="font-mono text-slate-200">read_file</span>, <span className="font-mono text-slate-200">write_file</span> w/ append,{' '}
-              <span className="font-mono text-slate-200">edit_file</span>, MCP HTTP proxy, 400 <span className="font-mono text-slate-200">remedy()</span>,{' '}
-              <span className="font-mono text-slate-200">compact()</span>, and <span className="font-mono text-slate-200">cancel</span>) plus a live WebSocket handshake.
-            </p>
-          </div>
-        ) : (
-        <>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {runScope === 'single' ? (
-          <div className="min-w-0">
-            <label htmlFor="nim-task" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Dataset Task ID (29 Official Public Dev Tasks · Local Store / HF)
-            </label>
-            <div className="flex gap-2">
-              <select
-                id="nim-task"
-                value={isOfficialDevTask ? selectedTaskId : '__custom__'}
-                onChange={(e) => {
-                  if (e.target.value !== '__custom__') handleTaskChange(e.target.value);
-                }}
-                className="min-w-0 flex-1 px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
-              >
-                <optgroup label="29 Official Public Dev Tasks (google/physical-engineerings-last-exam)">
-                  {OFFLINE_29_DEV_TASKS.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.id} ({t.domain}){cachedTaskIdSet.has(t.id) ? ' [Cached]' : ''}
-                    </option>
-                  ))}
-                </optgroup>
-                {!isOfficialDevTask && (
-                  <option value="__custom__">Dataset Task: {selectedTaskId}</option>
-                )}
-              </select>
-            </div>
-            <div className="mt-2.5 flex items-center gap-2">
-              <input
-                type="text"
-                aria-label="Explicit dataset task ID"
-                value={selectedTaskId}
-                onChange={(e) => setSelectedTaskId(e.target.value)}
-                className="min-w-0 flex-1 px-3 py-1.5 text-xs font-mono bg-[#0B111E] border border-slate-800 rounded-md text-slate-300 focus:outline-none focus:border-amber-500"
-                placeholder="Or type any HF dataset task ID"
-              />
-              <button
-                type="button"
-                onClick={() => fetchHfTaskPreview(selectedTaskId)}
-                disabled={streamingPreview || (!hfConfigured && !selectedTaskIsCached)}
-                title={
-                  selectedTaskIsCached
-                    ? 'Load instruction.md and files from single local dataset store'
-                    : hfConfigured
-                    ? 'Stream instruction.md and input files for this dataset task'
-                    : 'Set HF_TOKEN in Secrets or sync task to local store first'
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-50 text-amber-300 rounded-md whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>
-                  {streamingPreview ? 'Loading...' : selectedTaskIsCached ? 'Load from Store' : 'Stream from HF'}
-                </span>
-              </button>
-            </div>
-            {streamError && (
-              <div className="mt-2.5 text-[11px] text-red-300 font-mono leading-relaxed">{streamError}</div>
-            )}
-            {streamedPreviewFiles.length > 0 && (
-              <div className="mt-2.5 text-[11px] text-emerald-400 font-mono leading-relaxed">
-                {streamSource === 'local-store' ? 'Local store' : 'Streamed'} ({streamedPreviewFiles.length} file(s)):{' '}
-                {streamedPreviewFiles.slice(0, 5).map((f) => f.path).join(', ')}
-                {streamedPreviewFiles.length > 5 ? ` (+${streamedPreviewFiles.length - 5} more)` : ''}
-              </div>
-            )}
-          </div>
-          ) : (
-          <div className="bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold text-slate-100">
-                  Single Local Dataset Store (<span className="font-mono text-amber-300">{datasetStatus?.dataDir || './data/ple_dataset'}</span>)
-                </div>
-                <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
-                  {datasetStatus?.tasksCount ?? 0} task(s) stored
-                  <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-                  {((datasetStatus?.totalBytes || 0) / 1048576).toFixed(1)} MB
-                  <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-                  {datasetStatus?.runsCount ?? 0} run output(s) saved
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleSyncStoreOnce()}
-                disabled={syncingStore || !hfConfigured}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-50 text-emerald-300 rounded whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3 h-3" />
-                <span>{syncingStore ? 'Storing Tasks...' : 'Download All 29 Once'}</span>
-              </button>
-            </div>
-            {syncProgressText && (
-              <div className="text-[11px] font-mono text-amber-300">{syncProgressText}</div>
-            )}
-            <div>
-              <span className="block text-[11px] font-medium text-slate-300 mb-1.5">
-                Batch Inference Task Subset
-              </span>
-              <div className="inline-flex p-0.5 bg-[#111A2B] border border-slate-800 rounded-md gap-1">
-                {(
-                  [
-                    ['cached', `Cached (${cachedTaskIdSet.size})`],
-                    ['untested', 'Untested'],
-                    ['all29', 'All 29'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    onClick={() => setBatchSubset(key)}
-                    className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                      batchSubset === key
-                        ? 'bg-amber-500 text-slate-950 font-semibold'
-                        : 'text-slate-400 hover:text-slate-100'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-1.5">
-                {batchQueuedTaskIds.length} task(s) queued for sequential inference
-              </div>
-            </div>
-          </div>
-          )}
-
-          {testBackend === 'nim' ? (
-            <div className="min-w-0">
-              <label htmlFor="nim-model" className="block text-xs font-medium text-slate-300 mb-1.5">
-                NVIDIA NIM Model ID
-              </label>
-              <input
-                id="nim-model"
-                type="text"
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
-              />
-              <div className="mt-2.5 flex flex-wrap gap-x-3.5 gap-y-1.5">
-                {NIM_MODELS.map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setSelectedModel(m)}
-                    className="text-[11px] font-mono text-amber-400/90 hover:text-amber-300 underline underline-offset-2"
-                  >
-                    {m.split('/').slice(-1)[0]}
-                  </button>
-                ))}
-              </div>
-              <label className="mt-3.5 flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={fallbackOnOverload}
-                  onChange={(e) => setFallbackOnOverload(e.target.checked)}
-                  className="rounded border-slate-700 bg-[#0B111E] text-amber-500 focus:ring-amber-500"
-                />
-                <span>Auto-failover to lighter NIM models on HTTP 503 Overload</span>
-              </label>
+        {/* Core Parameters */}
+        <div className="p-5 space-y-5">
+          {testBackend === 'self-test' ? (
+            <div className="text-xs text-neutral-300 leading-relaxed">
+              Runs <span className="font-mono text-white">tests/test_custom_openai_harness.py</span> and{' '}
+              <span className="font-mono text-white">tests/test_protocol_ws.mjs</span> locally without API keys—verifying{' '}
+              <span className="font-mono text-white">submission.yaml</span>, tool calls, MCP discovery, compaction, and WebSocket Protocol v1 frames.
             </div>
           ) : (
-            <div className="min-w-0 space-y-3">
-              <div>
-                <label htmlFor="llama-url" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  llama-server OpenAI Endpoint (Browser Direct)
-                </label>
-                <input
-                  id="llama-url"
-                  type="text"
-                  value={llamaEndpoint}
-                  onChange={(e) => setLlamaEndpoint(e.target.value)}
-                  placeholder="http://127.0.0.1:8080/v1"
-                  className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
-                />
-                <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-mono">
-                  <button
-                    type="button"
-                    onClick={() => setLlamaEndpoint('http://127.0.0.1:8080/v1')}
-                    className="text-amber-400/90 hover:text-amber-300 underline underline-offset-2"
-                  >
-                    127.0.0.1:8080/v1
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setLlamaEndpoint(config.localTunnelUrl)}
-                    className="text-slate-400 hover:text-slate-200 underline underline-offset-2"
-                  >
-                    Kaggle Tunnel URL
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="llama-model" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Model Identifier
-                </label>
-                <input
-                  id="llama-model"
-                  type="text"
-                  value={llamaModel}
-                  onChange={(e) => setLlamaModel(e.target.value)}
-                  className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500"
-                />
-                <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1">
-                  {LLAMA_MODELS.map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setLlamaModel(m)}
-                      className="text-[11px] font-mono text-amber-400/90 hover:text-amber-300 underline underline-offset-2"
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                {runScope === 'single' ? (
+                  <div className="min-w-0 space-y-2.5">
+                    <label htmlFor="nim-task" className="block text-xs font-medium text-neutral-300">
+                      Dev Task
+                    </label>
+                    <select
+                      id="nim-task"
+                      value={isOfficialDevTask ? selectedTaskId : '__custom__'}
+                      onChange={(e) => {
+                        if (e.target.value !== '__custom__') handleTaskChange(e.target.value);
+                      }}
+                      className="w-full px-3 py-2 text-xs font-mono bg-black border border-neutral-700 rounded-md text-white focus:outline-none focus:border-white"
                     >
-                      {m}
-                    </button>
-                  ))}
-                </div>
+                      <optgroup label="29 Official Public Dev Tasks">
+                        {OFFLINE_29_DEV_TASKS.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.id} ({t.domain}){cachedTaskIdSet.has(t.id) ? ' [Cached]' : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                      {!isOfficialDevTask && (
+                        <option value="__custom__">Dataset Task: {selectedTaskId}</option>
+                      )}
+                    </select>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        aria-label="Explicit dataset task ID"
+                        value={selectedTaskId}
+                        onChange={(e) => setSelectedTaskId(e.target.value)}
+                        className="min-w-0 flex-1 px-3 py-1.5 text-xs font-mono bg-black border border-neutral-800 rounded-md text-neutral-200 focus:outline-none focus:border-white"
+                        placeholder="Task ID"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void fetchHfTaskPreview(selectedTaskId)}
+                        disabled={streamingPreview || (!hfConfigured && !selectedTaskIsCached)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-black border border-neutral-700 hover:border-neutral-500 disabled:opacity-40 text-white rounded-md whitespace-nowrap shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>
+                          {streamingPreview ? 'Loading...' : selectedTaskIsCached ? 'Load Store' : 'Load HF'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {streamError && (
+                      <div className="text-[11px] text-white font-mono">Error: {streamError}</div>
+                    )}
+                    {streamedPreviewFiles.length > 0 && (
+                      <div className="text-[11px] text-neutral-300 font-mono">
+                        {streamSource === 'local-store' ? 'Local' : 'HF'} ({streamedPreviewFiles.length} files)
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-medium text-white">Batch Task Subset</div>
+                        <div className="text-[11px] font-mono tabular-nums text-neutral-400 mt-0.5">
+                          {datasetStatus?.tasksCount ?? 0} stored · {batchQueuedTaskIds.length} queued
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void onSyncStoreOnce()}
+                          disabled={syncingStore || !hfConfigured}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-black border border-neutral-700 hover:border-neutral-500 disabled:opacity-40 text-white rounded whitespace-nowrap shrink-0"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>{syncingStore ? 'Caching...' : 'Cache All 29'}</span>
+                        </button>
+                        {syncingStore && syncJobId && onCancelSync && (
+                          <button
+                            type="button"
+                            onClick={() => void onCancelSync()}
+                            className="px-2 py-1.5 text-[11px] font-medium bg-black border border-neutral-600 hover:border-white text-white rounded whitespace-nowrap shrink-0"
+                          >
+                            Cancel
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {syncProgressText && (
+                      <div className="text-[11px] font-mono text-neutral-300">{syncProgressText}</div>
+                    )}
+                    <div className="inline-flex p-0.5 bg-black border border-neutral-800 rounded-md gap-1">
+                      {(
+                        [
+                          ['cached', `Cached (${cachedTaskIdSet.size})`],
+                          ['untested', 'Untested'],
+                          ['all29', 'All 29'],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setBatchSubset(key)}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                            batchSubset === key
+                              ? 'bg-white text-black font-semibold'
+                              : 'text-neutral-400 hover:text-white'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {testBackend === 'nim' ? (
+                  <div className="min-w-0 space-y-2">
+                    <label htmlFor="nim-model" className="block text-xs font-medium text-neutral-300">
+                      NVIDIA NIM Model
+                    </label>
+                    <input
+                      id="nim-model"
+                      type="text"
+                      value={selectedModel}
+                      onChange={(e) => setSelectedModel(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono bg-black border border-neutral-700 rounded-md text-white focus:outline-none focus:border-white"
+                    />
+                    <div className="flex flex-wrap gap-x-3 gap-y-1">
+                      {NIM_MODELS.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => setSelectedModel(m)}
+                          className={`text-[11px] font-mono underline underline-offset-2 ${
+                            selectedModel === m ? 'text-white font-semibold' : 'text-neutral-400 hover:text-white'
+                          }`}
+                        >
+                          {m.split('/').slice(-1)[0]}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="pt-1 flex items-center gap-2 text-xs text-neutral-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={fallbackOnOverload}
+                        onChange={(e) => setFallbackOnOverload(e.target.checked)}
+                        className="accent-white rounded"
+                      />
+                      <span>Auto-failover on HTTP 503 Overload</span>
+                    </label>
+                  </div>
+                ) : (
+                  <div className="min-w-0 space-y-3">
+                    <div>
+                      <label htmlFor="llama-url" className="block text-xs font-medium text-neutral-300 mb-1">
+                        llama-server Endpoint
+                      </label>
+                      <input
+                        id="llama-url"
+                        type="text"
+                        value={llamaEndpoint}
+                        onChange={(e) => setLlamaEndpoint(e.target.value)}
+                        placeholder="http://127.0.0.1:8080/v1"
+                        className="w-full px-3 py-2 text-xs font-mono bg-black border border-neutral-700 rounded-md text-white focus:outline-none focus:border-white"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="llama-model" className="block text-xs font-medium text-neutral-300 mb-1">
+                        Model Identifier
+                      </label>
+                      <input
+                        id="llama-model"
+                        type="text"
+                        value={llamaModel}
+                        onChange={(e) => setLlamaModel(e.target.value)}
+                        className="w-full px-3 py-2 text-xs font-mono bg-black border border-neutral-700 rounded-md text-white focus:outline-none focus:border-white"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
+
+              {runScope === 'single' && (
+                <div>
+                  <label htmlFor="nim-instr" className="block text-xs font-medium text-neutral-300 mb-1.5">
+                    Task Instruction
+                  </label>
+                  <textarea
+                    id="nim-instr"
+                    rows={4}
+                    value={customInstruction}
+                    onChange={(e) => setCustomInstruction(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-black border border-neutral-700 rounded-md text-white focus:outline-none focus:border-white leading-relaxed"
+                  />
+                </div>
+              )}
+            </>
           )}
         </div>
 
-        {runScope === 'single' && (
-          <div className="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="min-w-0">
-              <label htmlFor="nim-instr" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Task Instruction
-              </label>
-              <textarea
-                id="nim-instr"
-                rows={5}
-                value={customInstruction}
-                onChange={(e) => setCustomInstruction(e.target.value)}
-                className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 focus:outline-none focus:border-amber-500 leading-relaxed"
-              />
-            </div>
-            <div className="min-w-0">
-              <label htmlFor="nim-spec" className="block text-xs font-medium text-slate-300 mb-1.5">
-                Optional Extra Guidance File (extra_spec.txt)
-              </label>
-              <textarea
-                id="nim-spec"
-                rows={5}
-                value={starterSpec}
-                onChange={(e) => setStarterSpec(e.target.value)}
-                placeholder="Optional notes or constraints written to extra_spec.txt alongside task files..."
-                className="w-full px-3 py-2 text-xs font-mono bg-[#0B111E] border border-slate-700/80 rounded-md text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-amber-500 leading-relaxed"
-              />
-            </div>
-          </div>
-        )}
-
-        <div className="mt-6 bg-[#0B111E] border border-slate-800/90 rounded-md p-4 space-y-3">
-          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-100">
-                VM Streamable HTTP MCP Servers (Optional Live Tool Proxy)
-              </div>
-              <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
-                Enable local VM MCP servers (such as <span className="font-mono">python3 local_orch/vm_mcp_server.py</span> on <span className="font-mono">http://127.0.0.1:8000/mcp/</span>) to wire live <span className="font-mono">mcp_find</span> and <span className="font-mono">mcp_call</span> tools into tests.
-                {envMcpServers.length > 0 && (
-                  <span className="text-emerald-400 font-mono ml-1.5">
-                    · {envMcpServers.length} env endpoint(s) detected
+        {/* Progressive Disclosure: Extra Guidance & VM MCP Servers */}
+        {testBackend !== 'self-test' && (
+          <div>
+            <button
+              type="button"
+              onClick={() => setShowAdvancedOptions((v) => !v)}
+              className="w-full px-5 py-3 flex items-center justify-between text-left hover:bg-neutral-900/50 transition-colors"
+            >
+              <span className="text-xs font-medium text-neutral-300">
+                Extra Guidance &amp; VM MCP Servers
+                {mcpServers.some((s) => s.enabled) && (
+                  <span className="text-white font-mono ml-2">
+                    ({mcpServers.filter((s) => s.enabled).length} MCP active)
                   </span>
                 )}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => void handleProbeMcp()}
-                disabled={probingMcp}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-100 rounded whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className={`w-3 h-3 ${probingMcp ? 'animate-spin' : ''}`} />
-                <span>{probingMcp ? 'Probing...' : 'Probe MCP Tools'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setMcpServers((prev) => [
-                    ...prev,
-                    {
-                      id: `mcp-${Date.now()}`,
-                      name: `vm-mcp-${prev.length + 1}`,
-                      url: `http://127.0.0.1:${8000 + prev.length}/mcp/`,
-                      enabled: true,
-                    },
-                  ])
-                }
-                className="px-2.5 py-1.5 text-[11px] font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-amber-300 rounded whitespace-nowrap shrink-0"
-              >
-                + Add MCP
-              </button>
-            </div>
-          </div>
+              </span>
+              {showAdvancedOptions ? (
+                <ChevronDown className="w-4 h-4 text-neutral-400" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-neutral-400" />
+              )}
+            </button>
 
-          <div className="space-y-2">
-            {mcpServers.map((srv) => (
-              <div key={srv.id} className="flex flex-col sm:flex-row sm:items-center gap-2">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-300 shrink-0 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={srv.enabled}
-                    onChange={(e) =>
-                      setMcpServers((prev) =>
-                        prev.map((item) => (item.id === srv.id ? { ...item, enabled: e.target.checked } : item))
-                      )
-                    }
-                    className="accent-amber-500 rounded"
-                  />
-                  <span className="text-[11px] text-slate-400">Enable</span>
-                </label>
-                <input
-                  type="text"
-                  aria-label="Test MCP server name"
-                  value={srv.name}
-                  onChange={(e) =>
-                    setMcpServers((prev) =>
-                      prev.map((item) => (item.id === srv.id ? { ...item, name: e.target.value } : item))
-                    )
-                  }
-                  placeholder="vm-tools"
-                  className="sm:w-36 px-2.5 py-1.5 text-xs font-mono bg-[#111A2B] border border-slate-700/80 rounded text-slate-100 focus:outline-none focus:border-amber-500"
-                />
-                <input
-                  type="text"
-                  aria-label="Test MCP server Streamable HTTP URL"
-                  value={srv.url}
-                  onChange={(e) =>
-                    setMcpServers((prev) =>
-                      prev.map((item) => (item.id === srv.id ? { ...item, url: e.target.value } : item))
-                    )
-                  }
-                  placeholder="http://127.0.0.1:8000/mcp/"
-                  className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-[#111A2B] border border-slate-700/80 rounded text-slate-100 focus:outline-none focus:border-amber-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => setMcpServers((prev) => prev.filter((item) => item.id !== srv.id))}
-                  className="px-2 py-1.5 text-[11px] text-slate-400 hover:text-red-300 border border-slate-800 hover:border-red-500/40 rounded whitespace-nowrap shrink-0"
-                >
-                  Remove
-                </button>
-              </div>
-            ))}
-          </div>
+            {showAdvancedOptions && (
+              <div className="px-5 pb-5 pt-3 space-y-4 border-t border-neutral-800">
+                {runScope === 'single' && (
+                  <div>
+                    <label htmlFor="nim-spec" className="block text-xs text-neutral-300 mb-1.5">
+                      Optional <span className="font-mono">extra_spec.txt</span>
+                    </label>
+                    <textarea
+                      id="nim-spec"
+                      rows={3}
+                      value={starterSpec}
+                      onChange={(e) => setStarterSpec(e.target.value)}
+                      placeholder="Optional notes written alongside task files..."
+                      className="w-full px-3 py-2 text-xs font-mono bg-black border border-neutral-700 rounded-md text-white placeholder:text-neutral-600 focus:outline-none focus:border-white"
+                    />
+                  </div>
+                )}
 
-          {mcpProbeError && (
-            <div className="text-[11px] font-mono text-red-300">{mcpProbeError}</div>
-          )}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-neutral-300">
+                      Streamable HTTP MCP Servers (synced with Setup)
+                      {envMcpServers.length > 0 && (
+                        <span className="text-white font-mono ml-2">
+                          · {envMcpServers.length} env detected
+                        </span>
+                      )}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleProbeMcp()}
+                        disabled={probingMcp}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-black border border-neutral-700 hover:border-neutral-500 text-neutral-200 rounded whitespace-nowrap"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${probingMcp ? 'animate-spin' : ''}`} />
+                        <span>{probingMcp ? 'Probing...' : 'Probe'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateMcpServers((prev) => [
+                            ...prev,
+                            {
+                              id: `mcp-${Date.now()}`,
+                              name: `vm-mcp-${prev.length + 1}`,
+                              url: `http://127.0.0.1:${8000 + prev.length}/mcp/`,
+                              enabled: true,
+                            },
+                          ])
+                        }
+                        className="px-2.5 py-1 text-[11px] font-medium bg-black border border-neutral-700 hover:border-neutral-500 text-white rounded whitespace-nowrap"
+                      >
+                        + Add MCP
+                      </button>
+                    </div>
+                  </div>
 
-          {mcpProbeResult && (
-            <div className="pt-2 border-t border-slate-800/80 space-y-1.5 text-[11px] font-mono">
-              <div className="text-slate-300">
-                Probe result:{' '}
-                <span className={mcpProbeResult.reachableCount > 0 ? 'text-emerald-400' : 'text-amber-300'}>
-                  {mcpProbeResult.reachableCount}/{mcpProbeResult.servers.length} reachable · {mcpProbeResult.totalTools} tool(s)
-                </span>
-              </div>
-              {mcpProbeResult.servers.map((srv) => (
-                <div key={`${srv.name}-${srv.url}`} className="text-slate-400">
-                  <span className={srv.reachable ? 'text-emerald-400' : 'text-red-400'}>
-                    [{srv.reachable ? 'OK' : 'UNREACHABLE'}]
-                  </span>{' '}
-                  <span className="text-slate-200">{srv.name}</span> ({srv.url}){' '}
-                  {srv.reachable
-                    ? `→ tools: ${srv.tools.map((t) => t.toolName || t.name || t.qualifiedName || 'tool').join(', ') || 'none'}`
-                    : `→ ${srv.error || 'connection failed'}`}
+                  {mcpServers.length === 0 && (
+                    <div className="text-xs text-neutral-500">
+                      No MCP servers configured. Add one above or configure in Setup.
+                    </div>
+                  )}
+
+                  {mcpServers.map((srv) => (
+                    <div key={srv.id} className="flex flex-col sm:flex-row sm:items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-neutral-300 shrink-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={srv.enabled}
+                          onChange={(e) =>
+                            updateMcpServers((prev) =>
+                              prev.map((item) =>
+                                item.id === srv.id ? { ...item, enabled: e.target.checked } : item
+                              )
+                            )
+                          }
+                          className="accent-white rounded"
+                        />
+                        <span>On</span>
+                      </label>
+                      <input
+                        type="text"
+                        aria-label="Test MCP server name"
+                        value={srv.name}
+                        onChange={(e) =>
+                          updateMcpServers((prev) =>
+                            prev.map((item) =>
+                              item.id === srv.id ? { ...item, name: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="sm:w-36 px-2.5 py-1.5 text-xs font-mono bg-black border border-neutral-700 rounded text-white focus:outline-none focus:border-white"
+                      />
+                      <input
+                        type="text"
+                        aria-label="Test MCP server Streamable HTTP URL"
+                        value={srv.url}
+                        onChange={(e) =>
+                          updateMcpServers((prev) =>
+                            prev.map((item) =>
+                              item.id === srv.id ? { ...item, url: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-black border border-neutral-700 rounded text-white focus:outline-none focus:border-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateMcpServers((prev) => prev.filter((item) => item.id !== srv.id))
+                        }
+                        className="px-2 py-1.5 text-[11px] text-neutral-400 hover:text-white"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+
+                  {mcpProbeError && (
+                    <div className="text-[11px] font-mono text-white">Error: {mcpProbeError}</div>
+                  )}
+
+                  {mcpProbeResult && (
+                    <div className="pt-2 space-y-1 text-[11px] font-mono text-neutral-300">
+                      <div>
+                        Probe:{' '}
+                        <span className="text-white font-semibold">
+                          {mcpProbeResult.reachableCount}/{mcpProbeResult.servers.length} reachable ·{' '}
+                          {mcpProbeResult.totalTools} tools
+                        </span>
+                      </div>
+                      {mcpProbeResult.servers.map((srv) => (
+                        <div key={`${srv.name}-${srv.url}`} className="text-neutral-400">
+                          <span className={srv.reachable ? 'text-white font-semibold' : 'text-neutral-300'}>
+                            [{srv.reachable ? 'OK' : 'ERR'}]
+                          </span>{' '}
+                          {srv.name}:{' '}
+                          {srv.reachable
+                            ? srv.tools
+                                .map((t) => t.toolName || t.name || t.qualifiedName || 'tool')
+                                .join(', ') || 'none'
+                            : srv.error || 'failed'}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        </>
+              </div>
+            )}
+          </div>
         )}
 
-        <div className="mt-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4 pt-4 border-t border-slate-800/80">
-          {testBackend === 'self-test' ? (
-            <div className="min-w-0 flex-1 text-xs text-slate-400 leading-relaxed">
-              <span className="text-emerald-400 font-medium">Zero-secret local harness test</span>
-              <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span>Python 3.11 + Node Serve Protocol v1 WebSocket + Streamable HTTP MCP</span>
-            </div>
-          ) : testBackend === 'nim' ? (
-            <div className="min-w-0 flex-1 text-xs text-slate-400 leading-relaxed">
-              Secrets:{' '}
-              <span className={status?.configured ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
-                {status?.configured ? 'NVIDIA_API_KEY OK' : 'NVIDIA_API_KEY unset'}
-              </span>
-              <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span className={hfConfigured || selectedTaskIsCached ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
+        {/* Run Footer */}
+        <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-neutral-400">
+            {testBackend === 'self-test' ? (
+              <span>Zero-secret local harness test</span>
+            ) : testBackend === 'nim' ? (
+              <span>
+                {status?.configured ? 'NVIDIA_API_KEY OK' : 'NVIDIA_API_KEY unset'} ·{' '}
                 {selectedTaskIsCached && runScope === 'single'
                   ? 'Local Store OK'
                   : hfConfigured
                   ? 'HF_TOKEN OK'
                   : 'HF_TOKEN unset'}
               </span>
-              <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span>Outputs saved to runs/</span>
-            </div>
-          ) : (
-            <div className="min-w-0 flex-1 text-xs text-slate-400 leading-relaxed">
-              <span className="text-emerald-400 font-medium">Browser-direct /v1/chat/completions</span>
-              <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span className={hfConfigured || selectedTaskIsCached ? 'text-emerald-400 font-medium' : 'text-amber-400 font-medium'}>
-                {selectedTaskIsCached && runScope === 'single'
-                  ? 'Local Store OK'
-                  : hfConfigured
-                  ? 'HF_TOKEN OK'
-                  : 'HF_TOKEN unset'}
-              </span>
-              <span className="mx-1.5 text-slate-600" aria-hidden="true">·</span>
-              <span>Sandbox (/api/sandbox/*) + runs/ persistence</span>
-            </div>
-          )}
+            ) : (
+              <span>Direct /v1/chat/completions + Sandbox</span>
+            )}
+          </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2">
             {runScope === 'batch' && batchRunning && (
               <button
                 type="button"
                 onClick={() => void handleCancelBatchInference()}
-                className="px-3 py-2 text-xs font-medium bg-[#162032] border border-red-500/40 text-red-300 rounded-md whitespace-nowrap shrink-0"
+                className="px-3 py-2 text-xs font-medium bg-black border border-neutral-600 hover:border-white text-white rounded-md whitespace-nowrap"
               >
                 Stop Batch
               </button>
@@ -2135,26 +2076,26 @@ export function ArtifactTestView({
                 syncingStore ||
                 (testBackend !== 'self-test' &&
                   runScope === 'single' &&
-                  ((!hfConfigured && !selectedTaskIsCached) || (testBackend === 'nim' && !status?.configured))) ||
+                  ((!hfConfigured && !selectedTaskIsCached) ||
+                    (testBackend === 'nim' && !status?.configured))) ||
                 (testBackend !== 'self-test' &&
                   runScope === 'batch' &&
-                  (batchQueuedTaskIds.length === 0 || (testBackend === 'nim' && !status?.configured)))
+                  (batchQueuedTaskIds.length === 0 ||
+                    (testBackend === 'nim' && !status?.configured)))
               }
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-950 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0 max-w-full"
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-black bg-white hover:bg-neutral-200 disabled:opacity-40 disabled:cursor-not-allowed rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate max-w-xs sm:max-w-sm">
+              <span className="truncate max-w-xs">
                 {running
                   ? nimProgress || 'Running...'
                   : batchRunning
                   ? batchProgressText || 'Running Batch...'
                   : testBackend === 'self-test'
-                  ? 'Run custom-openai Harness Test'
+                  ? 'Run Self-Test'
                   : runScope === 'batch'
-                  ? `Run Batch Inference (${batchQueuedTaskIds.length})`
-                  : testBackend === 'nim'
-                  ? 'Run 1-Artifact Test (NIM)'
-                  : 'Run 1-Artifact Test (llama.cpp)'}
+                  ? `Run Batch (${batchQueuedTaskIds.length})`
+                  : 'Run 1-Task Test'}
               </span>
             </button>
           </div>
@@ -2162,17 +2103,17 @@ export function ArtifactTestView({
       </div>
 
       {(batchProgressText || batchResults.length > 0) && (
-        <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+        <div className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div className="text-xs font-semibold text-slate-100">
+              <div className="text-xs font-semibold text-white">
                 Sequential Batch Inference Results
               </div>
               {batchProgressText && (
-                <div className="text-[11px] font-mono text-amber-300 mt-0.5">{batchProgressText}</div>
+                <div className="text-[11px] font-mono text-neutral-300 mt-0.5">{batchProgressText}</div>
               )}
             </div>
-            <div className="text-[11px] font-mono tabular-nums text-slate-400">
+            <div className="text-[11px] font-mono tabular-nums text-neutral-400">
               {batchResults.filter((r) => r.usable).length} usable / {batchResults.length} finished
             </div>
           </div>
@@ -2180,7 +2121,7 @@ export function ArtifactTestView({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="border-b border-slate-800/90 text-slate-400 bg-[#0D1524]">
+                  <tr className="border-b border-neutral-800 text-neutral-400 bg-black">
                     <th className="py-2 px-4 font-medium">Task ID</th>
                     <th className="py-2 px-3 font-medium">Outcome</th>
                     <th className="py-2 px-3 font-medium text-right">Score</th>
@@ -2189,31 +2130,27 @@ export function ArtifactTestView({
                     <th className="py-2 px-4 font-medium">Note</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-800/70">
+                <tbody className="divide-y divide-neutral-800/80">
                   {batchResults.map((row) => (
-                    <tr key={row.taskId} className="h-9 hover:bg-slate-800/35">
-                      <td className="py-2 px-4 font-mono text-slate-100">{row.taskId}</td>
+                    <tr key={row.taskId} className="h-9 hover:bg-neutral-900/60">
+                      <td className="py-2 px-4 font-mono text-white">{row.taskId}</td>
                       <td
                         className={`py-2 px-3 font-medium ${
-                          row.status === 'error'
-                            ? 'text-red-400'
-                            : row.usable
-                            ? 'text-emerald-400'
-                            : 'text-amber-300'
+                          row.usable ? 'text-white font-semibold' : 'text-neutral-400'
                         }`}
                       >
                         {row.status === 'error' ? 'Error' : row.usable ? `Usable (${row.deliverableCount})` : 'No Deliverable'}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-200">
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-neutral-200">
                         {row.score !== null ? row.score.toFixed(2) : row.gradingStatus === 'docker-required' ? 'Docker Req' : '—'}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-neutral-300">
                         {row.tokensUsed.toLocaleString()}
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-300">
+                      <td className="py-2 px-3 text-right font-mono tabular-nums text-neutral-300">
                         {row.runtimeSec.toFixed(1)}s
                       </td>
-                      <td className="py-2 px-4 text-[11px] text-slate-400 truncate max-w-[320px]">
+                      <td className="py-2 px-4 text-[11px] text-neutral-400 truncate max-w-[320px]">
                         {row.error || row.gradingDetail || row.failureCategory}
                       </td>
                     </tr>
@@ -2226,16 +2163,16 @@ export function ArtifactTestView({
       )}
 
       {runError && (
-        <div className="bg-[#111A2B] border border-red-500/40 rounded-lg p-4 space-y-3">
-          <div className="text-xs text-red-300 font-mono whitespace-pre-wrap">{runError}</div>
+        <div className="bg-neutral-950 border border-neutral-600 rounded-lg p-4 space-y-3">
+          <div className="text-xs text-white font-mono whitespace-pre-wrap">Error: {runError}</div>
           {(runError.includes('503') || runError.includes('Overloaded') || runError.includes('429')) && (
-            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-neutral-800">
               {testBackend === 'nim' && (
                 <button
                   type="button"
                   onClick={() => void handleRunNimTest()}
                   disabled={running}
-                  className="px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-slate-100 rounded-md whitespace-nowrap shrink-0"
+                  className="px-3 py-1.5 text-xs font-medium bg-black border border-neutral-700 hover:border-neutral-500 text-white rounded-md whitespace-nowrap shrink-0"
                 >
                   Retry NIM Test
                 </button>
@@ -2245,7 +2182,7 @@ export function ArtifactTestView({
                   type="button"
                   onClick={() => void handleRunNimTest('nvidia/nemotron-3.5-lightning-30b-a3b')}
                   disabled={running}
-                  className="px-3 py-1.5 text-xs font-medium bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold rounded-md whitespace-nowrap shrink-0"
+                  className="px-3 py-1.5 text-xs font-semibold bg-white hover:bg-neutral-200 text-black rounded-md whitespace-nowrap shrink-0"
                 >
                   Try nemotron-3.5-lightning-30b-a3b
                 </button>
@@ -2258,7 +2195,7 @@ export function ArtifactTestView({
                   void handleRunSelfTest();
                 }}
                 disabled={running}
-                className="px-3 py-1.5 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 text-amber-300 rounded-md whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 text-xs font-medium bg-black border border-neutral-700 hover:border-neutral-500 text-neutral-200 rounded-md whitespace-nowrap shrink-0"
               >
                 Run custom-openai Harness Test (Local)
               </button>
@@ -2270,30 +2207,26 @@ export function ArtifactTestView({
       {/* Results View */}
       {result && (
         <div className="space-y-6">
-          <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-5 space-y-4">
+          <div className="bg-neutral-950 border border-neutral-800 rounded-lg p-5 space-y-4">
             <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
               <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-4 text-xs flex-1">
                 <div>
-                  <div className="text-slate-400">Artifact Status</div>
+                  <div className="text-neutral-400">Artifact Status</div>
                   <div
                     className={`font-semibold mt-1 ${
-                      result.manifestPreview.usable ? 'text-emerald-400' : 'text-red-400'
+                      result.manifestPreview.usable ? 'text-white' : 'text-neutral-400'
                     }`}
                   >
                     {result.manifestPreview.usable ? 'Deliverable Written' : 'No Deliverable Written'}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-400">Grader Score</div>
+                  <div className="text-neutral-400">Grader Score</div>
                   <div
                     className={`font-mono tabular-nums font-semibold mt-1 ${
-                      result.grading?.score !== null && result.grading?.score !== undefined
-                        ? result.grading.score >= 0.7
-                          ? 'text-emerald-400'
-                          : result.grading.score > 0
-                          ? 'text-amber-300'
-                          : 'text-red-400'
-                        : 'text-amber-300/90'
+                      result.grading?.score !== null && result.grading?.score !== undefined && result.grading.score >= 0.7
+                        ? 'text-white'
+                        : 'text-neutral-300'
                     }`}
                   >
                     {result.grading?.score !== null && result.grading?.score !== undefined
@@ -2308,19 +2241,19 @@ export function ArtifactTestView({
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-400">Duration</div>
-                  <div className="font-mono tabular-nums text-slate-100 font-semibold mt-1">
+                  <div className="text-neutral-400">Duration</div>
+                  <div className="font-mono tabular-nums text-white font-semibold mt-1">
                     {(result.durationMs / 1000).toFixed(2)}s
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-400">Cumulative Tokens</div>
-                  <div className="font-mono tabular-nums text-slate-100 font-semibold mt-1">
+                  <div className="text-neutral-400">Cumulative Tokens</div>
+                  <div className="font-mono tabular-nums text-white font-semibold mt-1">
                     {result.usage.input_tokens.toLocaleString()} in / {result.usage.output_tokens.toLocaleString()} out
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-400">Model Failure Tag</div>
+                  <div className="text-neutral-400">Model Failure Tag</div>
                   <select
                     aria-label="Model-assigned failure category"
                     value={selectedFailureCategory}
@@ -2328,7 +2261,7 @@ export function ArtifactTestView({
                       setSelectedFailureCategory(e.target.value as FailureCategory);
                       setSavedToTracker(false);
                     }}
-                    className="mt-1 bg-[#0B111E] border border-slate-700/80 rounded px-2 py-1 text-xs text-amber-300 focus:outline-none focus:border-amber-500"
+                    className="mt-1 bg-black border border-neutral-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-white"
                   >
                     {FAILURE_CATEGORIES.map((cat) => (
                       <option key={cat} value={cat}>
@@ -2338,8 +2271,8 @@ export function ArtifactTestView({
                   </select>
                 </div>
                 <div>
-                  <div className="text-slate-400">Manifest Hash Prefix</div>
-                  <div className="font-mono text-amber-400 font-semibold mt-1">
+                  <div className="text-neutral-400">Manifest Hash Prefix</div>
+                  <div className="font-mono text-white font-semibold mt-1">
                     {result.manifestPreview.harness_sha256_prefix}
                   </div>
                 </div>
@@ -2350,7 +2283,7 @@ export function ArtifactTestView({
                   type="button"
                   onClick={handleSaveToTracker}
                   disabled={savedToTracker}
-                  className="px-3.5 py-2 text-xs font-medium bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 disabled:opacity-70 text-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  className="px-3.5 py-2 text-xs font-medium bg-black border border-neutral-700 hover:border-neutral-500 disabled:opacity-60 text-white rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
                   {savedToTracker ? 'Recorded in Task Tracker' : 'Update Task Tracker'}
                 </button>
@@ -2358,10 +2291,10 @@ export function ArtifactTestView({
             </div>
 
             {result.grading && (
-              <div className="text-xs text-slate-200 bg-[#0B111E] border border-slate-800/80 rounded px-3.5 py-2.5 space-y-2">
+              <div className="text-xs text-neutral-200 bg-black border border-neutral-800 rounded px-3.5 py-2.5 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <span className="font-semibold text-amber-400">
+                    <span className="font-semibold text-white">
                       Grader ({result.grading.mode}):{' '}
                     </span>
                     <span>{result.grading.detail}</span>
@@ -2369,7 +2302,7 @@ export function ArtifactTestView({
                 </div>
                 {result.grading.criteriaResults && result.grading.criteriaResults.length > 0 && (
                   <details className="pt-1">
-                    <summary className="text-[11px] font-mono text-amber-300/90 hover:text-amber-200 cursor-pointer select-none">
+                    <summary className="text-[11px] font-mono text-neutral-300 hover:text-white cursor-pointer select-none">
                       View Criterion Breakdown ({result.grading.criteriaResults.filter((c) => c.passed).length}/
                       {result.grading.criteriaResults.length} passed)
                     </summary>
@@ -2377,18 +2310,18 @@ export function ArtifactTestView({
                       {result.grading.criteriaResults.map((c, idx) => (
                         <div
                           key={`${c.id || idx}`}
-                          className="p-2 rounded bg-[#111A2B] border border-slate-800/90 flex items-start justify-between gap-3"
+                          className="p-2 rounded bg-neutral-950 border border-neutral-800 flex items-start justify-between gap-3"
                         >
                           <div className="space-y-0.5">
-                            <div className="text-[11px] text-slate-100">
-                              <span className="font-mono text-slate-400 mr-1.5">{c.id || `C${idx + 1}`}</span>
+                            <div className="text-[11px] text-white">
+                              <span className="font-mono text-neutral-400 mr-1.5">{c.id || `C${idx + 1}`}</span>
                               {c.description}
                             </div>
-                            {c.reason && <div className="text-[11px] text-slate-400">{c.reason}</div>}
+                            {c.reason && <div className="text-[11px] text-neutral-400">{c.reason}</div>}
                           </div>
                           <span
                             className={`text-[11px] font-mono shrink-0 ${
-                              c.passed ? 'text-emerald-400' : 'text-red-400'
+                              c.passed ? 'text-white font-semibold' : 'text-neutral-400'
                             }`}
                           >
                             {c.passed ? 'PASS' : 'FAIL'} ({c.points ?? (c.passed ? 1 : 0)}/{c.maxPoints ?? 1})
@@ -2400,10 +2333,10 @@ export function ArtifactTestView({
                 )}
                 {result.grading.verifierOutput && (
                   <details className="pt-1">
-                    <summary className="text-[11px] font-mono text-slate-400 hover:text-slate-200 cursor-pointer select-none">
+                    <summary className="text-[11px] font-mono text-neutral-400 hover:text-white cursor-pointer select-none">
                       View Task Verifier Output
                     </summary>
-                    <pre className="mt-2 p-2.5 rounded bg-[#111A2B] border border-slate-800/90 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-44 overflow-y-auto">
+                    <pre className="mt-2 p-2.5 rounded bg-neutral-950 border border-neutral-800 text-[11px] font-mono text-neutral-300 whitespace-pre-wrap max-h-44 overflow-y-auto">
                       {result.grading.verifierOutput}
                     </pre>
                   </details>
@@ -2412,38 +2345,38 @@ export function ArtifactTestView({
             )}
 
             {result.failureReason && (
-              <div className="text-xs text-slate-300 bg-[#0B111E] border border-slate-800/80 rounded px-3 py-2">
-                <span className="font-semibold text-amber-400">Model Assessment ({selectedFailureCategory}): </span>
+              <div className="text-xs text-neutral-300 bg-black border border-neutral-800 rounded px-3 py-2">
+                <span className="font-semibold text-white">Model Assessment ({selectedFailureCategory}): </span>
                 {result.failureReason}
               </div>
             )}
 
             {result.skippedFiles && result.skippedFiles.length > 0 && (
-              <div className="text-xs text-amber-300 bg-[#0B111E] border border-amber-500/30 rounded px-3 py-2 font-mono">
+              <div className="text-xs text-neutral-200 bg-black border border-neutral-700 rounded px-3 py-2 font-mono">
                 Skipped {result.skippedFiles.length} large workspace file(s) due to stream cap:{' '}
                 {result.skippedFiles.map((s) => `${s.path} (${s.reason})`).join(', ')}
               </div>
             )}
           </div>
 
-          <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg p-5 space-y-3">
+          <div className="bg-neutral-950 border border-neutral-800 rounded-lg p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-mono font-semibold text-amber-400">
+              <div className="text-xs font-mono font-semibold text-white">
                 artifacts/{result.taskId}/final_message.md
               </div>
-              <span className="text-[11px] font-mono text-slate-400">
+              <span className="text-[11px] font-mono text-neutral-400">
                 {result.files.filter((f) => Boolean(f.isDeliverable || isDeliverableFilePath(f.path))).length} deliverable(s)
               </span>
             </div>
-            <p className="text-xs text-slate-100 leading-relaxed whitespace-pre-wrap bg-[#0B111E] border border-slate-800/80 rounded p-3.5 max-h-60 overflow-y-auto">
+            <p className="text-xs text-neutral-100 leading-relaxed whitespace-pre-wrap bg-black border border-neutral-800 rounded p-3.5 max-h-60 overflow-y-auto">
               {result.finalMessage || '(No final_message.md text emitted by model)'}
             </p>
             {result.templateReference?.available && (
               <details className="pt-1">
-                <summary className="text-[11px] font-mono text-slate-400 hover:text-amber-300 cursor-pointer select-none">
+                <summary className="text-[11px] font-mono text-neutral-400 hover:text-white cursor-pointer select-none">
                   Post-run Cross-Check: submission-template baseline final_message.md (reference only)
                 </summary>
-                <pre className="mt-2 p-3 rounded bg-[#0B111E] border border-slate-800/90 text-[11px] font-mono text-slate-300 whitespace-pre-wrap max-h-56 overflow-y-auto leading-relaxed">
+                <pre className="mt-2 p-3 rounded bg-black border border-neutral-800 text-[11px] font-mono text-neutral-300 whitespace-pre-wrap max-h-56 overflow-y-auto leading-relaxed">
                   {result.templateReference.finalMessage}
                 </pre>
               </details>
@@ -2451,24 +2384,24 @@ export function ArtifactTestView({
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-6 bg-[#0B111E] border border-slate-800/90 rounded-lg overflow-hidden">
-              <div className="bg-[#111A2B] px-5 py-3.5 border-b border-slate-800/80 flex items-center justify-between gap-3">
-                <div className="text-xs font-semibold text-slate-100 font-mono">
+            <div className="lg:col-span-6 bg-black border border-neutral-800 rounded-lg overflow-hidden">
+              <div className="bg-neutral-950 px-5 py-3.5 border-b border-neutral-800 flex items-center justify-between gap-3">
+                <div className="text-xs font-semibold text-white font-mono">
                   artifacts/{result.taskId}/ ({result.files.length} files)
                 </div>
                 {activeFile && (
                   <button
                     type="button"
                     onClick={handleCopyFile}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded transition-colors"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-neutral-200 bg-black border border-neutral-700 hover:border-neutral-500 rounded transition-colors"
                   >
-                    {copiedFile ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    {copiedFile ? <Check className="w-3 h-3 text-white" /> : <Copy className="w-3 h-3" />}
                     <span>{copiedFile ? 'Copied' : 'Copy'}</span>
                   </button>
                 )}
               </div>
 
-              <div className="p-2 border-b border-slate-800/80 flex flex-wrap gap-1 max-h-40 overflow-y-auto">
+              <div className="p-2 border-b border-neutral-800 flex flex-wrap gap-1 max-h-40 overflow-y-auto">
                 {[...result.files]
                   .sort((a, b) => Number(Boolean(b.isDeliverable)) - Number(Boolean(a.isDeliverable)))
                   .map((f) => (
@@ -2478,10 +2411,10 @@ export function ArtifactTestView({
                       onClick={() => setSelectedFilePath(f.path)}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-mono transition-colors ${
                         activeFile?.path === f.path
-                          ? 'bg-amber-500/15 text-amber-300'
+                          ? 'bg-white text-black font-semibold'
                           : f.isDeliverable
-                          ? 'text-emerald-300 hover:bg-slate-800/60'
-                          : 'text-slate-300 hover:bg-slate-800/60'
+                          ? 'text-white hover:bg-neutral-900'
+                          : 'text-neutral-400 hover:bg-neutral-900 hover:text-white'
                       }`}
                     >
                       <FileText className="w-3 h-3" />
@@ -2491,26 +2424,26 @@ export function ArtifactTestView({
               </div>
 
               {activeFile && (
-                <pre className="p-4 text-xs font-mono text-slate-100 overflow-x-auto max-h-[380px] leading-relaxed">
+                <pre className="p-4 text-xs font-mono text-neutral-100 overflow-x-auto max-h-[380px] leading-relaxed">
                   {activeFile.content}
                 </pre>
               )}
             </div>
 
-            <div className="lg:col-span-6 bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-800/80 text-xs font-semibold text-slate-100">
+            <div className="lg:col-span-6 bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-neutral-800 text-xs font-semibold text-white">
                 Live Protocol Trace ({result.trace.length} frames)
               </div>
-              <div className="divide-y divide-slate-800/80 max-h-[520px] overflow-y-auto">
+              <div className="divide-y divide-neutral-800 max-h-[520px] overflow-y-auto">
                 {result.trace.map((item) => (
                   <div key={item.step} className="px-4 py-3 text-xs">
                     <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                      <span className="text-amber-400 font-semibold">
+                      <span className="text-white font-semibold">
                         #{item.step} · {item.type}
                       </span>
-                      <span className="text-slate-400">{item.direction}</span>
+                      <span className="text-neutral-400">{item.direction}</span>
                     </div>
-                    <div className="text-slate-200 mt-1">{item.summary}</div>
+                    <div className="text-neutral-200 mt-1">{item.summary}</div>
                   </div>
                 ))}
               </div>

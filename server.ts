@@ -193,6 +193,11 @@ async function classifyFailureWithModel(params: {
   taskId: string;
   usable: boolean;
   deliverablePaths: string[];
+  invalidDeliverables?: string[];
+  hitTokenCap?: boolean;
+  gradingScore?: number | null;
+  gradingDetail?: string;
+  failedCriteria?: string[];
   turnsUsed: number;
   maxTurns: number;
   finalMessage: string;
@@ -206,6 +211,11 @@ async function classifyFailureWithModel(params: {
     taskId,
     usable,
     deliverablePaths,
+    invalidDeliverables = [],
+    hitTokenCap = false,
+    gradingScore = null,
+    gradingDetail = '',
+    failedCriteria = [],
     turnsUsed,
     maxTurns,
     finalMessage,
@@ -223,8 +233,23 @@ async function classifyFailureWithModel(params: {
     })
     .join('\n');
 
+  const hasValidDeliverable = usable && invalidDeliverables.length < deliverablePaths.length;
+  const lowRubricScore = typeof gradingScore === 'number' && gradingScore < 0.5;
+
   const heuristicFallback = (): { failureCategory: FailureCategory; failureReason: string } => {
     const joined = traceExcerpt.toLowerCase();
+    if (usable && invalidDeliverables.length > 0 && invalidDeliverables.length >= deliverablePaths.length) {
+      return {
+        failureCategory: 'Other',
+        failureReason: `Deliverable file is corrupt or invalid format (${invalidDeliverables.join(', ')}).`,
+      };
+    }
+    if (hitTokenCap) {
+      return {
+        failureCategory: 'Stopped Early',
+        failureReason: `Hit cumulative token budget after ${turnsUsed} turns before completing all requirements${gradingScore !== null ? ` (rubric score ${gradingScore.toFixed(2)})` : ''}.`,
+      };
+    }
     if (!usable) {
       if (
         joined.includes('modulenotfounderror') ||
@@ -249,6 +274,14 @@ async function classifyFailureWithModel(params: {
         failureReason: 'Agent finished without writing a new or modified deliverable file.',
       };
     }
+    if (lowRubricScore) {
+      return {
+        failureCategory: 'Other',
+        failureReason: gradingDetail
+          ? `Incomplete deliverable (${gradingDetail.slice(0, 180)}).`
+          : `Deliverable passed only partial rubric checks (score ${gradingScore?.toFixed(2)}).`,
+      };
+    }
     return { failureCategory: 'None', failureReason: 'Deliverable file written cleanly within turn budget.' };
   };
 
@@ -264,14 +297,19 @@ async function classifyFailureWithModel(params: {
           {
             role: 'system',
             content:
-              'Classify an engineering agent run into exactly one failureCategory from: ["None", "Drawing Callout", "Code Clause", "Unit Error", "Stopped Early", "Solver Setup", "Other"]. Return ONLY valid JSON with keys "failureCategory" and "failureReason" (1 concise sentence). Use "None" ONLY if usable=true and there were no blocking errors, unit issues, skipped critical files, or turn-limit cutoffs. If templateBaselineFinalMessage is provided, cross-check whether the deliverable format or key conclusion diverged from the reference baseline.',
+              'Classify an engineering agent run into exactly one failureCategory from: ["None", "Drawing Callout", "Code Clause", "Unit Error", "Stopped Early", "Solver Setup", "Other"]. Return ONLY valid JSON with keys "failureCategory" and "failureReason" (1 concise sentence). Use "None" ONLY if usable=true, hitTokenCap=false, and gradingScore is either null or >= 0.7 with no major missing requirements. If hitTokenCap=true use "Stopped Early"; if failedCriteria cite missing code clauses/drawings/units or missing MCP/Docker services, classify accordingly.',
           },
           {
             role: 'user',
             content: JSON.stringify({
               taskId,
-              usable,
+              usable: hasValidDeliverable,
+              hitTokenCap,
+              gradingScore,
+              gradingDetail: gradingDetail.slice(0, 300),
+              failedCriteria: failedCriteria.slice(0, 6),
               deliverablePaths,
+              invalidDeliverables,
               turnsUsed,
               maxTurns,
               skippedWorkspaceFiles: skippedWorkspaceFiles.slice(0, 10),
@@ -299,7 +337,7 @@ async function classifyFailureWithModel(params: {
       (c) => c.toLowerCase() === String(parsed.failureCategory || '').trim().toLowerCase()
     );
     if (!matched) return heuristicFallback();
-    if (!usable && matched === 'None') return heuristicFallback();
+    if ((!hasValidDeliverable || hitTokenCap || lowRubricScore) && matched === 'None') return heuristicFallback();
     return {
       failureCategory: matched,
       failureReason: String(parsed.failureReason || '').trim().slice(0, 220) || heuristicFallback().failureReason,
@@ -312,10 +350,10 @@ async function classifyFailureWithModel(params: {
 
 
 const TOOL_RESULT_CHARS = 30_000;
-const KEEP_RECENT_RESULTS = 12;
-const COMPACT_CHAR_THRESHOLD = 360_000;
+const KEEP_RECENT_RESULTS = 8;
+const COMPACT_CHAR_THRESHOLD = 180_000;
 const DEFAULT_MAX_TURNS = 80;
-const MAX_CUMULATIVE_TOKENS = 3_000_000;
+const MAX_CUMULATIVE_TOKENS = 5_000_000;
 const IMAGE_PRUNE_TURNS = 4;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_REPEAT_FAILURES = 3;
@@ -1606,7 +1644,7 @@ if ext == '.pdf':
         except Exception as e:
             extracted = f'[PDF extract error: {e}]'
     print(extracted)
-elif ext in ('.docx', '.xlsx'):
+elif ext in ('.docx', '.xlsx', '.xlsm'):
     try:
         with zipfile.ZipFile(p) as z:
             texts = []
@@ -1616,7 +1654,15 @@ elif ext in ('.docx', '.xlsx'):
                     texts.append(' '.join(t.strip() for t in root.itertext() if t and t.strip()))
             print('\\n'.join(texts))
     except Exception as e:
-        print(f'[OOXML extract error: {e}]')
+        try:
+            raw_head = open(p, 'rb').read(1200)
+            if b'\\x00' in raw_head:
+                preview = 'hex:' + raw_head[:64].hex()
+            else:
+                preview = raw_head.decode('utf-8', 'replace').strip()
+        except Exception:
+            preview = ''
+        print(f'[OOXML extract error: {e}]' + (f'\\n[Raw non-OOXML file preview ({os.path.getsize(p)} bytes)]:\\n{preview}' if preview else ''))
 `;
     try {
       const { stdout } = await execFileAsync('python3', ['-c', pyExtract, fullPath], {
@@ -1941,17 +1987,22 @@ async function gradeTaskDeliverables(params: {
         const criteriaText = fs.readFileSync(criteriaFiles[0], 'utf8').slice(0, 24000);
         const delivPriority = (p: string): number => {
           const lower = p.toLowerCase();
-          if (lower.startsWith('filesystem/') || lower.startsWith('output/') || lower.startsWith('deliverables/')) return 0;
-          if (/\.(docx|xlsx|xlsm|pdf|md|json|csv|txt)$/.test(lower) && !lower.includes('docprops/') && !lower.includes('_rels/')) return 1;
-          return 2;
+          if (lower.includes('docprops/') || lower.includes('_rels/')) return 3;
+          const isPrimaryExt = /\.(docx|xlsx|xlsm|pdf)$/.test(lower);
+          const inOutDir = lower.startsWith('filesystem/') || lower.startsWith('output/') || lower.startsWith('deliverables/');
+          if (isPrimaryExt && inOutDir) return 0;
+          if (isPrimaryExt) return 1;
+          if (inOutDir || /\.(md|json|csv|txt)$/.test(lower)) return 2;
+          return 3;
         };
         const prioritizedDeliverables = [...deliverables].sort((a, b) => delivPriority(a.path) - delivPriority(b.path));
         const extractedDeliverables: Array<{ path: string; excerpt: string }> = [];
         for (const deliv of prioritizedDeliverables.slice(0, 8)) {
           const excerpt = await extractDeliverableTextSnippet(verifierAppDir, deliv.path, extraPythonPath);
+          const limit = delivPriority(deliv.path) <= 1 ? 12000 : 3500;
           extractedDeliverables.push({
             path: deliv.path,
-            excerpt: (excerpt || deliv.content).slice(0, 4500),
+            excerpt: (excerpt || deliv.content).slice(0, limit),
           });
         }
 
@@ -2095,7 +2146,7 @@ async function gradeTaskDeliverables(params: {
 
 function isBinaryBuffer(buf: Buffer, filePath: string): boolean {
   const ext = path.extname(filePath).toLowerCase();
-  if (['.xlsx', '.xlsm', '.xls', '.pdf', '.zip', '.png', '.jpg', '.jpeg', '.dwg', '.bin'].includes(ext)) {
+  if (['.docx', '.xlsx', '.xlsm', '.xls', '.pdf', '.zip', '.png', '.jpg', '.jpeg', '.dwg', '.bin'].includes(ext)) {
     return true;
   }
   const sample = buf.subarray(0, 512);
@@ -2284,6 +2335,11 @@ async function executeSandboxTool(
       if (!rel) return 'ERROR: write_file requires a non-empty path.';
       if (args.content === undefined || args.content === null) {
         return 'ERROR: write_file requires a content string.';
+      }
+      const binaryExts = new Set(['.docx', '.xlsx', '.xlsm', '.xls', '.pdf', '.zip', '.png', '.jpg', '.jpeg', '.dwg', '.bin']);
+      const writeExt = path.extname(rel).toLowerCase();
+      if (binaryExts.has(writeExt)) {
+        return `ERROR: write_file writes UTF-8 text only and cannot create binary ${writeExt} files (${rel}). Generate ${rel} with python3 in bash (using python-docx/openpyxl or stdlib zipfile + xml.etree.ElementTree for OOXML) and verify it with inspect_artifact.`;
       }
       const target = resolveConfinedPath(workdir, rel);
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -3186,6 +3242,27 @@ async function runApp() {
 
       const mcpRuntime = mcpServers.length > 0 ? await buildMcpRuntime(mcpServers) : undefined;
       const hasLiveMcp = Boolean(mcpRuntime && mcpRuntime.toolMap.size > 0);
+      if (mcpRuntime && mcpRuntime.servers.length > 0) {
+        const failedMcps = mcpRuntime.servers.filter((s) => !s.reachable);
+        const okMcps = mcpRuntime.servers.filter((s) => s.reachable);
+        trace.push({
+          step: trace.length + 1,
+          direction: 'orchestrator->harness',
+          type: failedMcps.length > 0 && okMcps.length === 0 ? 'warn' : 'log',
+          summary: `MCP probe: ${okMcps.length}/${mcpRuntime.servers.length} reachable (${mcpRuntime.toolMap.size} tools)${
+            failedMcps.length > 0 ? `; unreachable: ${failedMcps.map((s) => `${s.name} (${s.error || 'error'})`).join(', ')}` : ''
+          }`,
+          payload: {
+            servers: mcpRuntime.servers.map((s) => ({
+              name: s.name,
+              url: s.url,
+              reachable: s.reachable,
+              toolCount: s.tools.length,
+              error: s.error,
+            })),
+          },
+        });
+      }
       const activeToolDefinitions = hasLiveMcp
         ? [...TOOL_DEFINITIONS, ...MCP_TOOL_DEFINITIONS]
         : TOOL_DEFINITIONS;
@@ -3199,7 +3276,7 @@ async function runApp() {
         ? '\nOffline Sandbox Note: Live Docker MCP services (such as OpenProject/Word at 127.0.0.1:8000/mcp/) are NOT running in this dataset-only web sandbox. Do NOT waste turns trying to start Docker or curl localhost:8000. Generate all required file deliverables directly via Python stdlib (zipfile/xml for .docx/.xlsx) and record any requested MCP action (e.g., an OpenProject work package) to `output/mcp_actions.json` or `output/openproject_work_package.md` while noting the offline MCP environment in your final answer.'
         : '';
 
-      const baseUserPrompt = `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nWorkspace folders (${streamed.workspaceFiles.length} files): ${dirSummary || 'none'}\nSample files: ${seededPreviewList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state${hasLiveMcp ? ', mcp_find, mcp_call' : ''}) and offline execution.\n${capabilitySummary}\nTurn & Token Budget: ${job.maxTurns} turns max (up to 3M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial complete deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nHow to execute:\n- Phase 0 Triage: Target only the relevant files using bash/find and inspect_artifact (use inspect_artifact for PDFs/DOCX/XLSX/DXF; do not batch-read unrelated site folders), and call pin_state early to store governing requirements and deliverable paths in .ple_state/.\n- Verification: Write calculations via Python in bash, ensure zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), keep every deliverable as a regular non-symlink file, and finish with a concise summary naming each deliverable path.`;
+      const baseUserPrompt = `Current working directory: . (relative paths only! If task instructions reference '/app/...' write to relative '...' without '/app/'; if instructions reference '/filesystem/...' use 'filesystem/...'; create parent directories with os.makedirs(..., exist_ok=True)).\nWorkspace folders (${streamed.workspaceFiles.length} files): ${dirSummary || 'none'}\nSample files: ${seededPreviewList || 'none'}${filesDirHint}${offlineMcpHint}\nSandbox Environment: Linux workdir with custom-openai tools (bash, read_file, write_file with append, edit_file with replace_all, inspect_artifact, pin_state${hasLiveMcp ? ', mcp_find, mcp_call' : ''}) and offline execution.\n${capabilitySummary}\nTurn & Token Budget: ${job.maxTurns} turns max (up to ${(MAX_CUMULATIVE_TOKENS / 1_000_000).toFixed(0)}M cumulative tokens). Spend ~6-12 turns inspecting relevant files, write an initial complete deliverable before half budget, verify it thoroughly, and end with a concise Markdown final summary.\nTask Instruction:\n${effectiveInstruction}\n\nHow to execute:\n- Phase 0 Triage: Target only the relevant files using bash/find and inspect_artifact (use inspect_artifact for PDFs/DOCX/XLSX/DXF; do not batch-read unrelated site folders), and call pin_state early to store governing requirements and deliverable paths in .ple_state/.\n- Verification: Write calculations via Python in bash, ensure zero Excel formula errors (#REF!/#DIV/0!/#VALUE!/#NAME?), keep every deliverable as a regular non-symlink file, and finish with a concise summary naming each deliverable path.`;
 
       const rebuildPinnedUserMessage = () => {
         if (messages.length < 2) return;
@@ -3224,6 +3301,22 @@ async function runApp() {
           } else if (ext === '.pdf') {
             const head = fs.readFileSync(abs).subarray(0, 16).toString('utf8');
             if (!head.startsWith('%PDF-')) return false;
+          } else if (ext === '.docx' || ext === '.xlsx' || ext === '.xlsm' || ext === '.zip') {
+            const buf = fs.readFileSync(abs);
+            if (buf.byteLength < 22) return false;
+            const startsZip =
+              buf[0] === 0x50 &&
+              buf[1] === 0x4b &&
+              ((buf[2] === 0x03 && buf[3] === 0x04) || (buf[2] === 0x05 && buf[3] === 0x06));
+            if (!startsZip) return false;
+            const hasEocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06])) !== -1;
+            if (!hasEocd) return false;
+            if (ext === '.docx' && !buf.includes(Buffer.from('word/document.xml', 'utf8'))) {
+              return false;
+            }
+            if ((ext === '.xlsx' || ext === '.xlsm') && !buf.includes(Buffer.from('xl/worksheets/', 'utf8'))) {
+              return false;
+            }
           }
           return true;
         } catch {
@@ -3646,14 +3739,12 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
           );
         }
         const cumulativeAfterTools = totalInputTokens + totalOutputTokens;
-        if (
-          cumulativeAfterTools >= Math.floor(MAX_CUMULATIVE_TOKENS * 0.9) &&
-          !tokenBudgetWarned &&
-          !hasDeliverableOnDisk()
-        ) {
+        if (cumulativeAfterTools >= Math.floor(MAX_CUMULATIVE_TOKENS * 0.85) && !tokenBudgetWarned) {
           tokenBudgetWarned = true;
           guardHints.push(
-            `URGENT TOKEN BUDGET WARNING (${cumulativeAfterTools.toLocaleString()} / ${MAX_CUMULATIVE_TOKENS.toLocaleString()} cumulative tokens used): Stop reading new files and IMMEDIATELY write every required deliverable file to disk right now.`
+            hasDeliverableOnDisk()
+              ? `URGENT TOKEN BUDGET WARNING (${cumulativeAfterTools.toLocaleString()} / ${MAX_CUMULATIVE_TOKENS.toLocaleString()} cumulative tokens used): Finish updating and verifying your deliverable(s) cleanly right now, then write your final summary.`
+              : `URGENT TOKEN BUDGET WARNING (${cumulativeAfterTools.toLocaleString()} / ${MAX_CUMULATIVE_TOKENS.toLocaleString()} cumulative tokens used): Stop reading new files and IMMEDIATELY write every required deliverable file to disk right now.`
           );
         }
         if (pendingImages.length > 0) {
@@ -3672,9 +3763,11 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         }
       };
 
+      let hitTokenCap = false;
       for (let turn = 0; turn < maxTurns; turn++) {
         const cumulativeTokensBeforeTurn = totalInputTokens + totalOutputTokens;
         if (cumulativeTokensBeforeTurn >= MAX_CUMULATIVE_TOKENS) {
+          hitTokenCap = true;
           trace.push({
             step: trace.length + 1,
             direction: 'orchestrator->harness',
@@ -3694,8 +3787,8 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         if (serializedLen > COMPACT_CHAR_THRESHOLD) {
           let cuts = compactOldToolResults(messages, false);
           serializedLen = JSON.stringify(messages).length;
-          if (serializedLen > 480_000) {
-            cuts += compactOldToolResults(messages, false, 6);
+          if (serializedLen > 280_000) {
+            cuts += compactOldToolResults(messages, false, 4);
           }
           if (cuts > 0) {
             trace.push({
@@ -3853,9 +3946,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
               continue;
             }
           }
-          finalMessage =
-            (finalHead + candidateText).trim() ||
-            stripThinkBlocks(msg.reasoning_content || '');
+          finalMessage = (finalHead + candidateText).trim();
           break;
         }
 
@@ -3864,13 +3955,26 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
         await runToolCalls(turn, toolCalls, maxTurns - (turn + 1), choice?.finish_reason);
       }
 
-      // Final tool-enabled flush turn if the loop exited without writing any deliverable
-      if (!hasDeliverableOnDisk()) {
+      const preFlushGate = hasDeliverableOnDisk() && !lastGatePassed ? await runDeterministicVerifyGate() : null;
+      if (preFlushGate) {
+        lastGatePassed = preFlushGate.passed;
+        trace.push({
+          step: trace.length + 1,
+          direction: 'orchestrator->harness',
+          type: 'log',
+          summary: `Post-loop Verification Gate ${preFlushGate.passed ? 'PASSED' : 'FAILED'}`,
+          payload: preFlushGate,
+        });
+      }
+
+      // Final tool-enabled flush turn if the loop exited without writing any valid deliverable
+      if (!hasDeliverableOnDisk() || (preFlushGate && !preFlushGate.passed)) {
         try {
           messages.push({
             role: 'user',
-            content:
-              'FINAL DELIVERABLE FLUSH: No deliverable file has been written to disk yet. Immediately call write_file or bash right now to write the required deliverable file(s) using your computed results.',
+            content: preFlushGate && !preFlushGate.passed
+              ? `FINAL DELIVERABLE FLUSH: Pre-Exit Verification Gate FAILED:\n${preFlushGate.report}\n\nImmediately use bash (python3) or restore valid files so every deliverable exists as a valid non-corrupt binary/text file right now.`
+              : 'FINAL DELIVERABLE FLUSH: No deliverable file has been written to disk yet. Immediately call write_file or bash (python3 for .docx/.xlsx/.pdf) right now to write the required deliverable file(s) using your computed results.',
           });
           const flushResp = await callModelWithRemedy(messages, 'auto');
           if (flushResp.ok) {
@@ -3928,9 +4032,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
               if (flushCalls.length > 0) {
                 await runToolCalls(maxTurns, flushCalls, 0, flushChoice?.finish_reason);
               } else if (!finalMessage) {
-                finalMessage =
-                  stripThinkBlocks(flushMsg.content || '') ||
-                  stripThinkBlocks(flushMsg.reasoning_content || '');
+                finalMessage = stripThinkBlocks(flushMsg.content || '');
               }
             }
           }
@@ -3963,19 +4065,20 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       producedFiles.sort((a, b) => Number(Boolean(b.isDeliverable)) - Number(Boolean(a.isDeliverable)));
 
       const deliverablePaths = producedFiles.filter((f) => Boolean(f.isDeliverable)).map((f) => f.path);
+      const invalidDeliverables = deliverablePaths.filter((p) => !isValidLocalDeliverable(p));
 
-      // First ask the agent itself (on the full conversation with tool_choice="none") for its real final output
+      // First ask the agent itself (on the compacted conversation with tool_choice="none") for its real final output
       if (!finalMessage) {
         try {
-          if (JSON.stringify(messages).length > Math.floor(COMPACT_CHAR_THRESHOLD * 0.65)) {
-            compactOldToolResults(messages, false);
+          if (JSON.stringify(messages).length > Math.floor(COMPACT_CHAR_THRESHOLD * 0.5)) {
+            compactOldToolResults(messages, false, 6);
           }
           messages.push({
             role: 'user',
             content:
-              `Stop calling tools now. Write your complete final engineering answer (final_message.md) in plain Markdown directly from what you inspected and computed in this session. State clearly: (1) your engineering conclusion/reply, (2) exact deliverable path(s) written on disk (${deliverablePaths.length > 0 ? deliverablePaths.join(', ') : 'none'}), and (3) any missing environment/MCP services or open items.`,
+              `Stop calling tools now. Write your complete final_message.md response immediately in plain Markdown starting with "# Engineering Summary" (output the final report directly—no meta-commentary about writing a summary). State clearly: (1) your engineering conclusion/reply, (2) exact deliverable path(s) written on disk (${deliverablePaths.length > 0 ? deliverablePaths.join(', ') : 'none'}${invalidDeliverables.length > 0 ? ` — INVALID/CORRUPT: ${invalidDeliverables.join(', ')}` : ''}), and (3) any missing environment/MCP services or open items.`,
           });
-          const agentWrapResp = await callModelWithRemedy(messages, 'none', Math.min(currentMaxOutput, 4096));
+          const agentWrapResp = await callModelWithRemedy(messages, 'none', Math.min(Math.max(currentMaxOutput, 4096), 8192));
           if (agentWrapResp.ok) {
             const agentWrapData = await parseUpstreamJson<{
               choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
@@ -3995,9 +4098,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
               });
             }
             const awMsg = agentWrapData.choices?.[0]?.message;
-            finalMessage =
-              stripThinkBlocks(awMsg?.content || '') ||
-              stripThinkBlocks(awMsg?.reasoning_content || '');
+            finalMessage = stripThinkBlocks(awMsg?.content || '');
           }
         } catch {
           // fall back to trace-based wrap-up below
@@ -4021,7 +4122,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
                 {
                   role: 'system',
                   content:
-                    'Write a concise plain-Markdown final_message.md summarizing an engineering agent run. State what was inspected, which deliverables were written (or explicitly state that 0 deliverables were written), and the exact technical/environment blockers.',
+                    'Write a concise plain-Markdown final_message.md starting directly with "# Engineering Summary". Do NOT output meta-commentary about writing a summary. State what was inspected, exact deliverables written (explicitly flag any invalid/corrupt files), and technical/environment findings.',
                 },
                 {
                   role: 'user',
@@ -4030,12 +4131,14 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
                     turnsUsed,
                     maxTurns,
                     deliverablePaths,
+                    invalidDeliverables,
+                    pinnedState,
                     instructionExcerpt: effectiveInstruction.slice(0, 1200),
                     recentTrace: recentSteps,
                   }),
                 },
               ],
-              max_tokens: 2048,
+              max_tokens: 3072,
               temperature: 0.2,
             },
             3,
@@ -4059,11 +4162,7 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
                 payload: { type: 'usage', model: activeModelName, input_tokens: wIn, output_tokens: wOut },
               });
             }
-            finalMessage = stripThinkBlocks(
-              wrapData.choices?.[0]?.message?.content ||
-                wrapData.choices?.[0]?.message?.reasoning_content ||
-                ''
-            );
+            finalMessage = stripThinkBlocks(wrapData.choices?.[0]?.message?.content || '');
           } else {
             const wrapErr = await wrapResp.text().catch(() => '');
             trace.push({
@@ -4086,7 +4185,20 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
       }
 
       if (!finalMessage) {
-        finalMessage = `Agent stopped after ${turnsUsed} turns for ${taskId} without emitting a text summary.`;
+        finalMessage = [
+          `# Engineering Summary (${taskId})`,
+          '',
+          `- **Model**: \`${activeModelName}\``,
+          `- **Turns used**: ${turnsUsed}/${maxTurns}`,
+          `- **Deliverables written**: ${deliverablePaths.length > 0 ? deliverablePaths.map((p) => `\`${p}\``).join(', ') : 'None'}`,
+          ...(invalidDeliverables.length > 0
+            ? [`- **Format warnings**: Invalid/corrupt deliverable file(s): ${invalidDeliverables.map((p) => `\`${p}\``).join(', ')}`]
+            : []),
+          ...(pinnedState.objective ? [`- **Objective**: ${pinnedState.objective}`] : []),
+          ...(pinnedState.decisions ? [`- **Key decisions**: ${pinnedState.decisions}`] : []),
+          '',
+          'Model returned empty assistant `content` at wrap-up (all output tokens spent inside hidden reasoning or turn limit reached).',
+        ].join('\n');
       }
 
       trace.push({
@@ -4165,6 +4277,13 @@ print(json.dumps({'passed': passed, 'verify_status': verify_status, 'missing': m
             taskId,
             usable,
             deliverablePaths,
+            invalidDeliverables,
+            hitTokenCap,
+            gradingScore: grading.score,
+            gradingDetail: grading.detail,
+            failedCriteria: (grading.criteriaResults || [])
+              .filter((c) => !c.passed)
+              .map((c) => `${c.description}${c.reason ? ` (${c.reason})` : ''}`),
             turnsUsed,
             maxTurns,
             finalMessage,

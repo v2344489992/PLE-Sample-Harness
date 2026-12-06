@@ -32,32 +32,27 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
   const lines = activeFile ? activeFile.content.split('\n') : [];
 
   return (
-    <div className="max-w-6xl mx-auto px-5 py-7 lg:px-8">
-      <div className="mb-6 border-b border-slate-800/80 pb-5 flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+    <div className="max-w-6xl mx-auto px-5 py-7 lg:px-8 space-y-6">
+      <div className="border-b border-neutral-800 pb-5 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-100">
-            Dual-Zone Repository Explorer
-          </h1>
-          <p className="text-sm text-slate-400 mt-1.5 max-w-2xl">
-            Inspect every generated file. Submission source stays clean inside{' '}
-            <span className="font-mono text-slate-200">{config.name}/</span> while test and proxy runners remain separated in{' '}
-            <span className="font-mono text-amber-400">local_orch/</span>.
+          <h1 className="text-2xl font-bold tracking-tight text-white">Generated Files</h1>
+          <p className="text-sm text-neutral-400 mt-1">
+            Inspect <span className="font-mono text-neutral-200">{config.name}/</span> submission source and{' '}
+            <span className="font-mono text-neutral-200">local_orch/</span> runner scripts.
           </p>
         </div>
-        <div className="text-xs text-slate-400 font-mono tabular-nums shrink-0">
-          {submissionFiles.length} submission files · {externalFiles.length} external scripts
+        <div className="text-xs text-neutral-400 font-mono tabular-nums shrink-0">
+          {submissionFiles.length} submission · {externalFiles.length} external
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* File Tree Pane */}
-        <div className="lg:col-span-4 bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-800/80 flex items-center gap-2">
-            <FolderGit2 className="w-4 h-4 text-amber-400 shrink-0" />
-            <span className="text-xs font-semibold text-slate-100 font-mono truncate">
-              {config.name}/
-            </span>
-            <span className="text-[11px] text-slate-400 ml-auto shrink-0">Git Repo</span>
+        {/* File Tree */}
+        <div className="lg:col-span-4 bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-neutral-800 flex items-center gap-2 text-xs">
+            <FolderGit2 className="w-4 h-4 text-white shrink-0" />
+            <span className="font-semibold text-white font-mono truncate">{config.name}/</span>
+            <span className="text-[11px] text-neutral-400 ml-auto shrink-0">Git</span>
           </div>
 
           <div className="p-2 space-y-0.5">
@@ -70,8 +65,8 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
                   onClick={() => setSelectedId(file.id)}
                   className={`w-full text-left px-3 py-2 rounded-md text-xs font-mono flex items-center justify-between gap-2 transition-colors ${
                     selected
-                      ? 'bg-amber-500/15 text-amber-300'
-                      : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
+                      ? 'bg-white text-black font-semibold'
+                      : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
                   }`}
                 >
                   <span className="flex items-center gap-2 truncate">
@@ -79,7 +74,11 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
                     <span className="truncate">{file.path}</span>
                   </span>
                   {file.editableField && (
-                    <span className="text-[10px] font-sans text-amber-400/90 shrink-0">
+                    <span
+                      className={`text-[10px] font-sans shrink-0 ${
+                        selected ? 'text-black' : 'text-neutral-400'
+                      }`}
+                    >
                       Editable
                     </span>
                   )}
@@ -88,12 +87,10 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
             })}
           </div>
 
-          <div className="px-4 py-3 border-y border-slate-800/80 bg-[#0D1524] flex items-center gap-2">
-            <Wrench className="w-4 h-4 text-slate-400 shrink-0" />
-            <span className="text-xs font-semibold text-slate-200 font-mono truncate">
-              local_orch/
-            </span>
-            <span className="text-[11px] text-slate-400 ml-auto shrink-0">Outside Git</span>
+          <div className="px-4 py-3 border-y border-neutral-800 flex items-center gap-2 text-xs">
+            <Wrench className="w-4 h-4 text-neutral-400 shrink-0" />
+            <span className="font-semibold text-neutral-200 font-mono truncate">local_orch/</span>
+            <span className="text-[11px] text-neutral-400 ml-auto shrink-0">Local</span>
           </div>
 
           <div className="p-2 space-y-0.5">
@@ -106,8 +103,8 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
                   onClick={() => setSelectedId(file.id)}
                   className={`w-full text-left px-3 py-2 rounded-md text-xs font-mono flex items-center gap-2 transition-colors ${
                     selected
-                      ? 'bg-amber-500/15 text-amber-300'
-                      : 'text-slate-300 hover:bg-slate-800/60 hover:text-white'
+                      ? 'bg-white text-black font-semibold'
+                      : 'text-neutral-300 hover:bg-neutral-900 hover:text-white'
                   }`}
                 >
                   <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
@@ -118,35 +115,29 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
           </div>
         </div>
 
-        {/* Code Viewer / Inline Editor Pane */}
-        <div className="lg:col-span-8 bg-[#0B111E] border border-slate-800/90 rounded-lg overflow-hidden">
+        {/* Code Viewer / Inline Editor */}
+        <div className="lg:col-span-8 bg-black border border-neutral-800 rounded-lg overflow-hidden">
           {activeFile && (
             <>
-              <div className="bg-[#111A2B] px-5 py-3.5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="bg-neutral-950 px-5 py-3.5 border-b border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-xs">
-                    <span className="font-mono font-semibold text-slate-100 truncate">
-                      {activeFile.zone === 'submission'
-                        ? `${config.name}/${activeFile.path}`
-                        : activeFile.path}
-                    </span>
-                    <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span className="text-slate-400">
-                      {activeFile.zone === 'submission' ? 'Hashed in manifest.json' : 'External scratch script'}
-                    </span>
+                  <div className="font-mono text-xs font-semibold text-white truncate">
+                    {activeFile.zone === 'submission'
+                      ? `${config.name}/${activeFile.path}`
+                      : activeFile.path}
                   </div>
-                  <p className="text-xs text-slate-400 mt-1">{activeFile.purpose}</p>
+                  <p className="text-xs text-neutral-400 mt-0.5">{activeFile.purpose}</p>
                 </div>
 
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={() => handleCopy(activeFile)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-800 hover:border-white hover:text-white rounded-md transition-colors whitespace-nowrap shrink-0"
                   >
                     {copiedId === activeFile.id ? (
                       <>
-                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <Check className="w-3.5 h-3.5 text-white" />
                         <span>Copied</span>
                       </>
                     ) : (
@@ -159,24 +150,24 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
                   <button
                     type="button"
                     onClick={() => downloadSingleFile(activeFile)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-black bg-white hover:bg-neutral-200 rounded-md transition-colors whitespace-nowrap shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Save File</span>
+                    <span>Save</span>
                   </button>
                 </div>
               </div>
 
               {activeFile.editableField === 'systemPrompt' ? (
-                <div className="p-4">
-                  <div className="text-[11px] text-amber-400 mb-2">
-                    Live editor: changes update prompts/system.md and your exported ZIP bundle immediately.
+                <div className="p-4 space-y-2">
+                  <div className="text-[11px] text-neutral-300">
+                    Changes update prompts/system.md and your exported ZIP immediately.
                   </div>
                   <textarea
                     rows={18}
                     value={config.systemPrompt}
                     onChange={(e) => onChangeConfig({ systemPrompt: e.target.value })}
-                    className="w-full p-4 text-xs font-mono bg-[#080D18] border border-slate-800 rounded-md text-slate-100 focus:outline-none focus:border-amber-500 leading-relaxed"
+                    className="w-full p-4 text-xs font-mono bg-neutral-950 border border-neutral-800 rounded-md text-white focus:outline-none focus:border-white leading-relaxed"
                   />
                 </div>
               ) : (
@@ -184,11 +175,11 @@ export function RepoExplorerView({ config, files, onChangeConfig }: RepoExplorer
                   <table className="w-full border-collapse">
                     <tbody>
                       {lines.map((line, idx) => (
-                        <tr key={idx} className="hover:bg-slate-800/30">
-                          <td className="select-none pr-4 text-right text-slate-600 tabular-nums w-10 align-top">
+                        <tr key={idx} className="hover:bg-neutral-900/60">
+                          <td className="select-none pr-4 text-right text-neutral-600 tabular-nums w-10 align-top">
                             {idx + 1}
                           </td>
-                          <td className="text-slate-200 whitespace-pre">{line || ' '}</td>
+                          <td className="text-neutral-200 whitespace-pre">{line || ' '}</td>
                         </tr>
                       ))}
                     </tbody>

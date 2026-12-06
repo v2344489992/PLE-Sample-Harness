@@ -38,7 +38,7 @@ function downloadPngFromSvg(svgEl: SVGSVGElement | null, filename: string) {
     canvas.height = height * scale;
     const ctx = canvas.getContext('2d');
     if (ctx) {
-      ctx.fillStyle = '#0B111E';
+      ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.scale(scale, scale);
       ctx.drawImage(img, 0, 0, width, height);
@@ -89,13 +89,13 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
   return (
     <div className="space-y-6">
       {/* Figure 1: Ablations & Failure Modes */}
-      <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-neutral-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="text-sm font-semibold text-white">
               Figure 1. Controlled Ablation Impact & Failure Breakdown
             </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <p className="text-xs text-neutral-400 mt-0.5">
               Supports Rubric Criterion 1 (Insight & Failure Analysis · 25 pts).
             </p>
           </div>
@@ -103,7 +103,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             <button
               type="button"
               onClick={() => downloadSvgElement(fig1Ref.current, 'figure1_ablations_failures')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-700 hover:border-neutral-500 rounded transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               <span>SVG</span>
@@ -111,7 +111,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             <button
               type="button"
               onClick={() => downloadPngFromSvg(fig1Ref.current, 'figure1_ablations_failures')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-950 bg-amber-500 hover:bg-amber-400 rounded transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-black bg-white hover:bg-neutral-200 rounded transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               <span>PNG</span>
@@ -119,7 +119,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
           </div>
         </div>
 
-        <div className="p-4 bg-[#0B111E] overflow-x-auto">
+        <div className="p-4 bg-black overflow-x-auto">
           <svg
             ref={fig1Ref}
             viewBox="0 0 720 260"
@@ -127,11 +127,11 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             role="img"
             aria-label="Controlled Ablation Impact and Failure Mode Breakdown Chart"
           >
-            <rect width="720" height="260" fill="#0B111E" />
-            <text x="20" y="26" fill="#F8FAFC" fontSize="13" fontWeight="600">
+            <rect width="720" height="260" fill="#000000" />
+            <text x="20" y="26" fill="#FFFFFF" fontSize="13" fontWeight="600">
               A. Controlled Ablations (Dev Score)
             </text>
-            <text x="410" y="26" fill="#F8FAFC" fontSize="13" fontWeight="600">
+            <text x="410" y="26" fill="#FFFFFF" fontSize="13" fontWeight="600">
               B. Logged Failure Modes
             </text>
 
@@ -140,26 +140,36 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
               const y = 52 + idx * 48;
               const barW = Math.max(4, Math.min(200, abl.afterScore * 200));
               const delta = abl.afterScore - abl.beforeScore;
-              const fill = delta > 0 ? '#16A34A' : delta < 0 ? '#DC2626' : '#64748B';
+              const fill = delta > 0 ? '#FFFFFF' : delta < 0 ? '#525252' : '#A3A3A3';
               return (
                 <g key={abl.id}>
-                  <text x="20" y={y + 12} fill="#CBD5E1" fontSize="10">
+                  <text x="20" y={y + 12} fill="#D4D4D4" fontSize="10">
                     {abl.change.slice(0, 34)}
                   </text>
-                  <rect x="20" y={y + 18} width="200" height="12" rx="2" fill="#162032" />
-                  <rect x="20" y={y + 18} width={barW} height="12" rx="2" fill={fill} />
-                  <text x="228" y={y + 28} fill="#E2E8F0" fontSize="10">
+                  <rect x="20" y={y + 18} width="200" height="12" rx="2" fill="#171717" />
+                  <rect
+                    x="20"
+                    y={y + 18}
+                    width={barW}
+                    height="12"
+                    rx="2"
+                    fill={fill}
+                    stroke={delta < 0 ? '#FFFFFF' : 'none'}
+                    strokeDasharray={delta < 0 ? '3 2' : undefined}
+                    strokeWidth={delta < 0 ? '1' : '0'}
+                  />
+                  <text x="228" y={y + 28} fill="#E5E5E5" fontSize="10">
                     {abl.afterScore.toFixed(2)} ({delta >= 0 ? `+${delta.toFixed(2)}` : delta.toFixed(2)})
                   </text>
                 </g>
               );
             })}
 
-            <line x1="385" y1="36" x2="385" y2="240" stroke="#1E293B" strokeWidth="1" />
+            <line x1="385" y1="36" x2="385" y2="240" stroke="#262626" strokeWidth="1" />
 
             {/* Right: Failure counts */}
             {failureEntries.length === 0 ? (
-              <text x="410" y="80" fill="#64748B" fontSize="11">
+              <text x="410" y="80" fill="#737373" fontSize="11">
                 No failures logged yet.
               </text>
             ) : (
@@ -168,12 +178,12 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
                 const barW = Math.max(8, (count / maxFailCount) * 180);
                 return (
                   <g key={cat}>
-                    <text x="410" y={y + 10} fill="#CBD5E1" fontSize="10">
+                    <text x="410" y={y + 10} fill="#D4D4D4" fontSize="10">
                       {cat}
                     </text>
-                    <rect x="410" y={y + 16} width="180" height="10" rx="2" fill="#162032" />
-                    <rect x="410" y={y + 16} width={barW} height="10" rx="2" fill="#F59E0B" />
-                    <text x="600" y={y + 25} fill="#F8FAFC" fontSize="10">
+                    <rect x="410" y={y + 16} width="180" height="10" rx="2" fill="#171717" />
+                    <rect x="410" y={y + 16} width={barW} height="10" rx="2" fill="#FFFFFF" />
+                    <text x="600" y={y + 25} fill="#FFFFFF" fontSize="10">
                       {count}
                     </text>
                   </g>
@@ -185,13 +195,13 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
       </div>
 
       {/* Figure 2: Cross-Model Generalizability */}
-      <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-neutral-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="text-sm font-semibold text-white">
               Figure 2. Cross-Model Generalizability (Accuracy vs. Mean Tokens)
             </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <p className="text-xs text-neutral-400 mt-0.5">
               Supports Rubric Criterion 3 (Cross-Model Generalizability · 15 pts).
             </p>
           </div>
@@ -199,7 +209,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             <button
               type="button"
               onClick={() => downloadSvgElement(fig2Ref.current, 'figure2_cross_model')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-700 hover:border-neutral-500 rounded transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               <span>SVG</span>
@@ -207,7 +217,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             <button
               type="button"
               onClick={() => downloadPngFromSvg(fig2Ref.current, 'figure2_cross_model')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-950 bg-amber-500 hover:bg-amber-400 rounded transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-black bg-white hover:bg-neutral-200 rounded transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               <span>PNG</span>
@@ -215,7 +225,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
           </div>
         </div>
 
-        <div className="p-4 bg-[#0B111E] overflow-x-auto">
+        <div className="p-4 bg-black overflow-x-auto">
           {(() => {
             const fig2Height = Math.max(240, 58 + state.models.length * 46);
             return (
@@ -226,15 +236,15 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
                 role="img"
                 aria-label="Cross-Model Score and Token Cost Comparison Chart"
               >
-                <rect width="720" height={fig2Height} fill="#0B111E" />
-                <text x="20" y="26" fill="#F8FAFC" fontSize="13" fontWeight="600">
-                  Cross-Model Dev Score (Amber) &amp; Mean Tokens/Task (Slate Blue)
+                <rect width="720" height={fig2Height} fill="#000000" />
+                <text x="20" y="26" fill="#FFFFFF" fontSize="13" fontWeight="600">
+                  Cross-Model Dev Score (White) &amp; Mean Tokens/Task (Gray)
                 </text>
 
-                <rect x="460" y="15" width="10" height="10" fill="#F59E0B" />
-                <text x="476" y="24" fill="#CBD5E1" fontSize="10">Avg Score</text>
-                <rect x="560" y="15" width="10" height="10" fill="#38BDF8" />
-                <text x="576" y="24" fill="#CBD5E1" fontSize="10">Tokens/Task</text>
+                <rect x="460" y="15" width="10" height="10" fill="#FFFFFF" />
+                <text x="476" y="24" fill="#D4D4D4" fontSize="10">Avg Score</text>
+                <rect x="560" y="15" width="10" height="10" fill="#A3A3A3" />
+                <text x="576" y="24" fill="#D4D4D4" fontSize="10">Tokens/Task</text>
 
                 {state.models.map((m, idx) => {
                   const y = 52 + idx * 46;
@@ -243,18 +253,18 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
                   const tokW = Math.max(4, Math.min(260, (m.meanTokensPerTask / maxTokens) * 260));
                   return (
                     <g key={m.id}>
-                      <text x="20" y={y + 10} fill="#F8FAFC" fontSize="11" fontWeight="600">
+                      <text x="20" y={y + 10} fill="#FFFFFF" fontSize="11" fontWeight="600">
                         {m.label.slice(0, 32)} {m.isStage2Target ? '[Stage 2]' : ''}
                       </text>
-                      <rect x="20" y={y + 16} width="260" height="8" rx="2" fill="#162032" />
-                      <rect x="20" y={y + 16} width={scoreW} height="8" rx="2" fill="#F59E0B" />
-                      <text x="288" y={y + 23} fill="#FBBF24" fontSize="10">
+                      <rect x="20" y={y + 16} width="260" height="8" rx="2" fill="#171717" />
+                      <rect x="20" y={y + 16} width={scoreW} height="8" rx="2" fill="#FFFFFF" />
+                      <text x="288" y={y + 23} fill="#FFFFFF" fontSize="10">
                         {(scorePct * 100).toFixed(0)}% ({m.tasksPassed}/{m.totalTasks})
                       </text>
 
-                      <rect x="400" y={y + 16} width="220" height="8" rx="2" fill="#162032" />
-                      <rect x="400" y={y + 16} width={(tokW * 220) / 260} height="8" rx="2" fill="#38BDF8" />
-                      <text x="628" y={y + 23} fill="#CBD5E1" fontSize="10">
+                      <rect x="400" y={y + 16} width="220" height="8" rx="2" fill="#171717" />
+                      <rect x="400" y={y + 16} width={(tokW * 220) / 260} height="8" rx="2" fill="#A3A3A3" />
+                      <text x="628" y={y + 23} fill="#D4D4D4" fontSize="10">
                         {(m.meanTokensPerTask / 1000).toFixed(1)}k
                       </text>
                     </g>
@@ -267,13 +277,13 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
       </div>
 
       {/* Figure 3: Efficiency & Scaling Curve */}
-      <div className="bg-[#111A2B] border border-slate-800/90 rounded-lg overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-800/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="bg-neutral-950 border border-neutral-800 rounded-lg overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-neutral-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="text-sm font-semibold text-white">
               Figure 3. Compute Budget Scaling & Plateau Curve
             </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <p className="text-xs text-neutral-400 mt-0.5">
               Supports Rubric Criterion 4 (Efficiency & Scaling · 20 pts).
             </p>
           </div>
@@ -281,7 +291,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             <button
               type="button"
               onClick={() => downloadSvgElement(fig3Ref.current, 'figure3_scaling_plateau')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-[#162032] border border-slate-700/80 hover:border-amber-500/60 rounded transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-neutral-200 bg-black border border-neutral-700 hover:border-neutral-500 rounded transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               <span>SVG</span>
@@ -289,7 +299,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             <button
               type="button"
               onClick={() => downloadPngFromSvg(fig3Ref.current, 'figure3_scaling_plateau')}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-950 bg-amber-500 hover:bg-amber-400 rounded transition-colors"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-black bg-white hover:bg-neutral-200 rounded transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               <span>PNG</span>
@@ -297,7 +307,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
           </div>
         </div>
 
-        <div className="p-4 bg-[#0B111E] overflow-x-auto">
+        <div className="p-4 bg-black overflow-x-auto">
           <svg
             ref={fig3Ref}
             viewBox="0 0 720 260"
@@ -305,8 +315,8 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             role="img"
             aria-label="Compute Scaling and Accuracy Plateau Curve"
           >
-            <rect width="720" height="260" fill="#0B111E" />
-            <text x="60" y="24" fill="#F8FAFC" fontSize="13" fontWeight="600">
+            <rect width="720" height="260" fill="#000000" />
+            <text x="60" y="24" fill="#FFFFFF" fontSize="13" fontWeight="600">
               Dev-Set Score vs. Compute Budget ({state.budgetMetric})
             </text>
 
@@ -315,8 +325,8 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
               const y = 210 - val * 160;
               return (
                 <g key={val}>
-                  <line x1="60" y1={y} x2="670" y2={y} stroke="#1E293B" strokeWidth="1" />
-                  <text x="16" y={y + 4} fill="#94A3B8" fontSize="10">
+                  <line x1="60" y1={y} x2="670" y2={y} stroke="#262626" strokeWidth="1" />
+                  <text x="16" y={y + 4} fill="#A3A3A3" fontSize="10">
                     {val.toFixed(2)}
                   </text>
                 </g>
@@ -327,7 +337,7 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
             {sortedScaling.length > 1 && (
               <polyline
                 fill="none"
-                stroke="#F59E0B"
+                stroke="#FFFFFF"
                 strokeWidth="2.5"
                 points={sortedScaling
                   .map((pt) => {
@@ -352,20 +362,20 @@ export function Stage1Figures({ state, tasks }: Stage1FiguresProps) {
                         y1="44"
                         x2={x}
                         y2="210"
-                        stroke="#F59E0B"
+                        stroke="#FFFFFF"
                         strokeDasharray="4 4"
                         strokeWidth="1.2"
                       />
-                      <text x={Math.min(x + 6, 560)} y="56" fill="#FBBF24" fontSize="10">
+                      <text x={Math.min(x + 6, 560)} y="56" fill="#FFFFFF" fontSize="10" fontWeight="600">
                         Plateau ({pt.label})
                       </text>
                     </>
                   )}
-                  <circle cx={x} cy={y} r="5" fill={pt.isPlateau ? '#F59E0B' : '#F8FAFC'} stroke="#0B111E" strokeWidth="2" />
-                  <text x={x - 14} y={y - 10} fill="#E2E8F0" fontSize="10">
+                  <circle cx={x} cy={y} r="5" fill={pt.isPlateau ? '#FFFFFF' : '#A3A3A3'} stroke="#000000" strokeWidth="2" />
+                  <text x={x - 14} y={y - 10} fill="#E5E5E5" fontSize="10">
                     {pt.devScore.toFixed(2)}
                   </text>
-                  <text x={x - 20} y="232" fill="#94A3B8" fontSize="10">
+                  <text x={x - 20} y="232" fill="#A3A3A3" fontSize="10">
                     {pt.label}
                   </text>
                 </g>

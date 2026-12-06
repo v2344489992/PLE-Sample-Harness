@@ -921,10 +921,12 @@ async def _run_agent_cases(tb, serve_mod) -> None:
     done_frames = [f for f in ws.sent_frames if f.get("type") == "done"]
     assert len(done_frames) == 1 and "restored from snapshot: output/design.json<-best_feasible" in done_frames[0]["final_message"]
 
-    # Also verify non-dict mcp_call arguments error cleanly
+    # Also verify non-dict mcp_call arguments error cleanly and binary write_file extensions are rejected
     ag = serve_mod.Agent(tb.Session(_MockWebSocket(workdir, []), json.loads(task_frame)))
     bad_mcp_res = await ag.run_tool("mcp_call", {"tool": "foo", "arguments": "[1, 2]"})
     assert "must be a JSON object" in bad_mcp_res
+    bad_docx_res = await ag.run_tool("write_file", {"path": "output/bad.docx", "content": "plain text"})
+    assert bad_docx_res.startswith("error:") and ".docx" in bad_docx_res
 
 
 def main() -> None:
