@@ -3,17 +3,15 @@ import { ConfiguratorView } from './components/ConfiguratorView';
 import { DevEvalLabView } from './components/DevEvalLabView';
 import { RepoExplorerView } from './components/RepoExplorerView';
 import { RunbookView } from './components/RunbookView';
-import { Stage1WriteupView } from './components/Stage1WriteupView';
 import { TopHeader } from './components/TopHeader';
 import { auditSubmission } from './engine/auditor';
+import { OFFLINE_29_DEV_TASKS } from './engine/devTasks';
 import { exportSubmissionBundleZip } from './engine/exporter';
 import { generateRepositoryFiles } from './engine/generator';
 import { DEFAULT_CONFIG } from './engine/presets';
-import { DEFAULT_STAGE1_WRITEUP_STATE, OFFLINE_29_DEV_TASKS } from './engine/writeupData';
 import {
   DevLabSubTab,
   DevTaskRecord,
-  Stage1WriteupState,
   SubmissionConfig,
   WorkbenchView,
 } from './types/ple';
@@ -21,7 +19,6 @@ import {
 const CONFIG_STORAGE_KEY = 'ple-workbench-config-v1';
 const RUNBOOK_STORAGE_KEY = 'ple-workbench-runbook-v1';
 const TASKS_STORAGE_KEY = 'ple-workbench-tasks-v1';
-const WRITEUP_STORAGE_KEY = 'ple-workbench-writeup-v1';
 
 function loadSavedConfig(): SubmissionConfig {
   try {
@@ -66,39 +63,10 @@ function loadSavedTasks(): DevTaskRecord[] {
   }
 }
 
-function loadSavedWriteup(): Stage1WriteupState {
-  try {
-    const raw = localStorage.getItem(WRITEUP_STORAGE_KEY);
-    if (!raw) return DEFAULT_STAGE1_WRITEUP_STATE;
-    const parsed = JSON.parse(raw) as Partial<Stage1WriteupState>;
-    const merged: Stage1WriteupState = { ...DEFAULT_STAGE1_WRITEUP_STATE, ...parsed };
-    const isUntouchedLegacyTwoModelDefault =
-      Array.isArray(parsed.models) &&
-      parsed.models.length === 2 &&
-      parsed.models[0]?.id === 'nemotron-ultra-550b' &&
-      parsed.models[1]?.id === 'claude-opus-5-5' &&
-      parsed.models.every((m) => (m.tasksPassed || 0) === 0 && (m.avgScore || 0) === 0);
-
-    if (isUntouchedLegacyTwoModelDefault) {
-      merged.models = DEFAULT_STAGE1_WRITEUP_STATE.models;
-      if (
-        typeof parsed.markdownDraft === 'string' &&
-        parsed.markdownDraft.includes('NVIDIA Nemotron 3 Ultra 550B** (`openai-compatible/nvidia/nemotron-3-ultra-550b-a55b`) and **Claude Opus 5.5**')
-      ) {
-        merged.markdownDraft = DEFAULT_STAGE1_WRITEUP_STATE.markdownDraft;
-      }
-    }
-    return merged;
-  } catch {
-    return DEFAULT_STAGE1_WRITEUP_STATE;
-  }
-}
-
 export default function App() {
   const [config, setConfig] = useState<SubmissionConfig>(loadSavedConfig);
   const [completedStepIds, setCompletedStepIds] = useState<string[]>(loadSavedRunbookIds);
   const [devTasks, setDevTasks] = useState<DevTaskRecord[]>(loadSavedTasks);
-  const [writeupState, setWriteupState] = useState<Stage1WriteupState>(loadSavedWriteup);
   const [activeView, setActiveView] = useState<WorkbenchView>('configurator');
   const [devLabSubTab, setDevLabSubTab] = useState<DevLabSubTab>('tasks');
   const [isExporting, setIsExporting] = useState(false);
@@ -132,14 +100,6 @@ export default function App() {
     }
   }, [devTasks]);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(WRITEUP_STORAGE_KEY, JSON.stringify(writeupState));
-    } catch {
-      // ignore storage quota failures
-    }
-  }, [writeupState]);
-
   const files = useMemo(() => generateRepositoryFiles(config), [config]);
   const findings = useMemo(() => auditSubmission(config, files), [config, files]);
 
@@ -160,8 +120,8 @@ export default function App() {
   const handleExportBundle = async () => {
     setIsExporting(true);
     try {
-      const filename = await exportSubmissionBundleZip(config, files, writeupState.markdownDraft);
-      setExportNotice(`Exported ${filename} (${config.name}/ + local_orch/ + stage1_writeup/)`);
+      const filename = await exportSubmissionBundleZip(config, files);
+      setExportNotice(`Exported ${filename} (${config.name}/ + local_orch/)`);
       setTimeout(() => setExportNotice(null), 4500);
     } finally {
       setIsExporting(false);
@@ -250,14 +210,6 @@ export default function App() {
             completedIds={completedStepIds}
             onToggleStep={handleToggleRunbookStep}
             onClearProgress={() => setCompletedStepIds([])}
-          />
-        </div>
-        <div className={activeView === 'writeup' ? 'block' : 'hidden'}>
-          <Stage1WriteupView
-            config={config}
-            tasks={devTasks}
-            state={writeupState}
-            onChangeState={setWriteupState}
           />
         </div>
       </main>

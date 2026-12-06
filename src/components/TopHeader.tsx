@@ -16,7 +16,6 @@ const NAV_ITEMS: Array<{ id: WorkbenchView; label: string }> = [
   { id: 'explorer', label: 'Files' },
   { id: 'dev-lab', label: 'Evaluate' },
   { id: 'runbook', label: 'Runbook' },
-  { id: 'writeup', label: 'Writeup' },
 ];
 
 export function TopHeader({

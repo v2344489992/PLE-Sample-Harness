@@ -3,8 +3,7 @@ import { GeneratedFile, SubmissionConfig } from '../types/ple';
 
 export async function exportSubmissionBundleZip(
   config: SubmissionConfig,
-  files: GeneratedFile[],
-  writeupMarkdown?: string
+  files: GeneratedFile[]
 ): Promise<string> {
   const zip = new JSZip();
   const repoRootName = config.name.trim() || 'ple-submission';
@@ -16,10 +15,6 @@ export async function exportSubmissionBundleZip(
       // External scripts stay strictly outside the submission git directory
       zip.file(file.path, file.content);
     }
-  }
-
-  if (writeupMarkdown && writeupMarkdown.trim()) {
-    zip.file('stage1_writeup/writeup_draft.md', writeupMarkdown);
   }
 
   // Include an empty placeholder README in local_orch/workdir so users see the scratch folder

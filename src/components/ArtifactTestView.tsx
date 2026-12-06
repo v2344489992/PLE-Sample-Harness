@@ -1,7 +1,7 @@
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Download, FileText, Play, RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LLAMA_MODEL_SPECS, PROVIDER_PRESETS } from '../engine/presets';
-import { OFFLINE_29_DEV_TASKS } from '../engine/writeupData';
+import { OFFLINE_29_DEV_TASKS } from '../engine/devTasks';
 import { DevTaskRecord, FailureCategory, SubmissionConfig, VmMcpServerConfig } from '../types/ple';
 
 const FAILURE_CATEGORIES: FailureCategory[] = [

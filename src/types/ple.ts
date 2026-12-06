@@ -1,8 +1,6 @@
-export type WorkbenchView = 'configurator' | 'explorer' | 'runbook' | 'dev-lab' | 'writeup';
+export type WorkbenchView = 'configurator' | 'explorer' | 'runbook' | 'dev-lab';
 
 export type DevLabSubTab = 'tasks' | 'nim-test' | 'protocol';
-
-export type WriteupSubTab = 'rubric' | 'figures' | 'draft';
 
 export type HarnessArchitecture = 'custom-openai' | 'modular-python' | 'pi-template';
 
@@ -141,73 +139,4 @@ export interface DevTaskRecord {
   finalMessagePreview: string;
   failureCategory: FailureCategory;
   source: 'catalog' | 'github' | 'imported-artifacts' | 'nim-live';
-}
-
-export interface ModelComparisonEntry {
-  id: string;
-  label: string;
-  modelApi: string;
-  isStage2Target: boolean;
-  tasksPassed: number;
-  totalTasks: number;
-  avgScore: number;
-  meanTokensPerTask: number;
-  estimatedCostUsd: number;
-  sharedImprovements: string;
-  modelSpecificNotes: string;
-}
-
-export interface AblationExperiment {
-  id: string;
-  change: string;
-  beforeScore: number;
-  afterScore: number;
-  worked: boolean;
-  notes: string;
-}
-
-export interface FailureLogEntry {
-  id: string;
-  taskId: string;
-  category: FailureCategory;
-  summary: string;
-  rootCause: string;
-  fixApplied: string;
-}
-
-export interface ScalingPoint {
-  id: string;
-  label: string;
-  budgetValue: number;
-  devScore: number;
-  isPlateau: boolean;
-}
-
-export interface TrajectoryStep {
-  id: string;
-  phase: string;
-  agentAction: string;
-  licensedEngineerWorkflow: string;
-  outcome: 'held-up' | 'shortcut' | 'missing-skill';
-  domainSkill: string;
-}
-
-export interface Stage1WriteupState {
-  models: ModelComparisonEntry[];
-  ablations: AblationExperiment[];
-  failures: FailureLogEntry[];
-  budgetMetric: 'tokens' | 'calls' | 'runtime_min' | 'parallel_attempts';
-  scalingPoints: ScalingPoint[];
-  plateauNote: string;
-  headroomEstimate: string;
-  trajectoryTaskId: string;
-  trajectorySteps: TrajectoryStep[];
-  rubricScores: {
-    insight: number;
-    reasoning: number;
-    crossModel: number;
-    efficiency: number;
-    clarity: number;
-  };
-  markdownDraft: string;
 }
